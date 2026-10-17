@@ -9,6 +9,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Validates a committed profile by actually launching the embedded openvpn
@@ -19,6 +21,7 @@ import java.util.List;
 final class OpenVpnHoldTester {
     private static final long HOLD_DEADLINE_MS = 5_000L;
     private static volatile String cachedVersion;
+    private static final Pattern OPENSSL_VERSION = Pattern.compile("OpenSSL\\s+(\\d[0-9A-Za-z.\\-]*)");
 
     interface HoldCallback {
         void onResult(boolean passed, String version, String openssl, String failureTail);
@@ -170,7 +173,9 @@ final class OpenVpnHoldTester {
                     if (line.startsWith("OpenVPN ") && versionLine.isEmpty()) {
                         versionLine = line;
                     }
-                    if (line.contains("OpenSSL") && opensslLine.isEmpty()) {
+                    // The first line mentions OpenSSL only among the build flags
+                    // ("[SSL (OpenSSL)]"); the version is on the "library versions" line.
+                    if (opensslLine.isEmpty() && !extractOpenssl(line).isEmpty()) {
                         opensslLine = line;
                     }
                 }
@@ -220,17 +225,10 @@ final class OpenVpnHoldTester {
         return versionLine;
     }
 
+    /** "OpenSSL 3.5.7" from a line that names an OpenSSL version, or "" when it does not. */
     private static String extractOpenssl(String line) {
-        int idx = line.indexOf("OpenSSL");
-        if (idx < 0) {
-            return "";
-        }
-        String rest = line.substring(idx);
-        String[] parts = rest.split("\\s+");
-        if (parts.length >= 2) {
-            return parts[0] + " " + parts[1];
-        }
-        return parts[0];
+        Matcher m = OPENSSL_VERSION.matcher(line);
+        return m.find() ? "OpenSSL " + m.group(1) : "";
     }
 
     private static String versionOnly(String combined) {
