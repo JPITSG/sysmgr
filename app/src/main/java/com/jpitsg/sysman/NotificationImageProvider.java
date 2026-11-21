@@ -14,8 +14,9 @@ import java.io.FileNotFoundException;
 
 /**
  * Minimal read-only content provider that exposes stored notification-history
- * images so they can be shared with other apps (the app has no androidx
- * FileProvider). Serves only well-formed notification image files.
+ * images, and the pictures kept by the Notification Backup history, so they can
+ * be shared with other apps (the app has no androidx FileProvider). Serves only
+ * well-formed notification image files.
  */
 public final class NotificationImageProvider extends ContentProvider {
     static final String AUTHORITY = "com.jpitsg.sysman.notificationimages";
@@ -95,7 +96,9 @@ public final class NotificationImageProvider extends ContentProvider {
         if (name == null || name.contains("/") || name.contains("\\") || !name.startsWith("notification-")) {
             return null;
         }
-        return new File(new File(getContext().getFilesDir(), IMAGE_DIR), name);
+        String dir = name.startsWith(NotificationBackupHistoryStore.IMAGE_PREFIX)
+                ? NotificationBackupHistoryStore.IMAGE_DIR : IMAGE_DIR;
+        return new File(new File(getContext().getFilesDir(), dir), name);
     }
 
     /** Sniffs a concrete image MIME type from the file header; falls back to image/*. */

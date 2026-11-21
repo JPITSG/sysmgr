@@ -37,19 +37,19 @@ final class NotificationBackupStore {
             return;
         }
         Context app = context.getApplicationContext();
-        int dropped = 0;
+        List<String> dropped = new ArrayList<>();
         synchronized (LOCK) {
             List<JSONObject> entries = readLocked(app);
             entries.add(record);
             while (entries.size() > MAX_ITEMS) {
-                entries.remove(0);
-                dropped++;
+                dropped.add(NotificationBackup.keyOf(entries.remove(0)));
             }
             writeLocked(app, entries);
         }
-        if (dropped > 0) {
-            LogStore.append(app, "notification", "Backup outbox full; dropped " + dropped
+        if (!dropped.isEmpty()) {
+            LogStore.append(app, "notification", "Backup outbox full; dropped " + dropped.size()
                     + " oldest queued notification(s) (cap=" + MAX_ITEMS + ")");
+            NotificationBackupHistoryStore.markDropped(app, dropped);
         }
         broadcastChanged(app);
     }

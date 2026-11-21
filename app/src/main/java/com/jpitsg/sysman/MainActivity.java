@@ -43,6 +43,7 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.Layout;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
@@ -86,10 +87,12 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import static com.jpitsg.sysman.Ui.COLOR_BAD;
 import static com.jpitsg.sysman.Ui.COLOR_BORDER;
@@ -180,6 +183,16 @@ public final class MainActivity extends Activity {
     private TextView notificationBackupCountPill;
     private TextView notificationBackupLastSentValue;
     private TextView notificationBackupSentCountValue;
+    private LinearLayout notificationBackupHistorySection;
+    private LinearLayout notificationBackupHistoryList;
+    private LinearLayout notificationBackupHistoryPageRow;
+    private Button notificationBackupHistoryPrevButton;
+    private Button notificationBackupHistoryNextButton;
+    private TextView notificationBackupHistoryPageLabel;
+    private int notificationBackupHistoryPage;
+    private volatile boolean backupHistoryRefreshInFlight;
+    private volatile boolean pendingBackupHistoryRefresh;
+    private volatile boolean pendingBackupHistoryForce;
     private TextView systemBackupPill;
     private Panel upgradePanel;
     private TextView upgradePill;
@@ -205,7 +218,9 @@ public final class MainActivity extends Activity {
     private volatile boolean notificationBackupRefreshInFlight;
     private volatile boolean pendingNotificationBackupRefresh;
     private LinearLayout volumeRuleList;
-    private NotificationHistoryStore.Entry pendingImageSaveEntry;
+    /** The picture waiting on the save picker, from either history, and the entry's source for the log. */
+    private File pendingImageSaveFile;
+    private String pendingImageSaveSource;
     private TextView logView;
     private Button startTrackingButton;
     private Button stopTrackingButton;
@@ -435,6 +450,9 @@ public final class MainActivity extends Activity {
     private File pendingUpgradeApk;
     private boolean autoUpgradeCheckPending;
     private String renderedNotificationHistoryKey;
+    private String renderedBackupHistoryKey;
+    /** Backup History cards the user opened; they stay open when the list redraws. */
+    private final Set<String> expandedBackupHistoryIds = new HashSet<>();
     private final LruCache<String, Bitmap> notificationImageCache =
             new LruCache<String, Bitmap>(notificationImageCacheSizeKb()) {
                 @Override
@@ -684,6 +702,7 @@ public final class MainActivity extends Activity {
         consumeProjectionRequest(getIntent());
         refreshStatusAndLog();
         refreshNotificationHistory();
+        refreshNotificationBackupHistory();
         liveStatusHandler.removeCallbacks(liveStatusTicker);
         liveStatusHandler.post(liveStatusTicker);
     }
@@ -1389,6 +1408,54 @@ public final class MainActivity extends Activity {
                 statsCard, "Last notification sent", "Never", COLOR_TEXT_DIM);
         notificationBackupSentCountValue = addInfoRow(
                 statsCard, "Notifications sent", "0", COLOR_TEXT_DIM);
+
+        buildNotificationBackupHistory(frame.content);
+    }
+
+    /**
+     * The History under Statistics: the notifications handed to the server, newest first,
+     * laid out like Notification History's list (Refresh and Clear above, 25 cards a page,
+     * Prev and Next below). It stays hidden until something has been backed up.
+     */
+    private void buildNotificationBackupHistory(LinearLayout content) {
+        LinearLayout historySection = newColumn();
+        historySection.setClipChildren(false);
+        historySection.setVisibility(View.GONE);
+        content.addView(historySection, matchWrapParams());
+        notificationBackupHistorySection = historySection;
+        addSectionHeading(historySection, "History");
+
+        LinearLayout buttons = newRow();
+        historySection.addView(buttons, matchWrapParams());
+        addRowButton(buttons, tonalButton("Refresh", R.drawable.ic_refresh, action("refresh_backup_history")));
+        addRowButton(buttons, neutralButton("Clear", R.drawable.ic_trash, action("clear_backup_history")));
+
+        notificationBackupHistoryList = newColumn();
+        notificationBackupHistoryList.setClipChildren(false);
+        LinearLayout.LayoutParams listLp = matchWrapParams();
+        listLp.topMargin = dp(16);
+        historySection.addView(notificationBackupHistoryList, listLp);
+
+        notificationBackupHistoryPageRow = newRow();
+        LinearLayout.LayoutParams pageRowLp = matchWrapParams();
+        pageRowLp.topMargin = dp(16);
+        historySection.addView(notificationBackupHistoryPageRow, pageRowLp);
+        notificationBackupHistoryPrevButton = neutralButton("Prev", R.drawable.ic_arrow_back,
+                action("backup_history_prev"));
+        notificationBackupHistoryPageRow.addView(notificationBackupHistoryPrevButton,
+                inRow(notificationBackupHistoryPageRow, 0, dp(BUTTON_MIN_HEIGHT), 1f));
+        notificationBackupHistoryPageLabel = new TextView(this);
+        notificationBackupHistoryPageLabel.setGravity(Gravity.CENTER);
+        notificationBackupHistoryPageLabel.setTextSize(12);
+        notificationBackupHistoryPageLabel.setTextColor(COLOR_TEXT_DIM);
+        notificationBackupHistoryPageLabel.setIncludeFontPadding(false);
+        notificationBackupHistoryPageLabel.setLineSpacing(0, 1.1f);
+        notificationBackupHistoryPageRow.addView(notificationBackupHistoryPageLabel,
+                inRow(notificationBackupHistoryPageRow, 0, dp(BUTTON_MIN_HEIGHT), 1.6f));
+        notificationBackupHistoryNextButton = neutralButton("Next", R.drawable.ic_chevron_right,
+                action("backup_history_next"));
+        notificationBackupHistoryPageRow.addView(notificationBackupHistoryNextButton,
+                inRow(notificationBackupHistoryPageRow, 0, dp(BUTTON_MIN_HEIGHT), 1f));
     }
 
     private void buildGpsLoggerPanel() {
@@ -2337,6 +2404,149 @@ public final class MainActivity extends Activity {
         return key.toString();
     }
 
+    // ------------------------------------------------------------
+    //  Notification Backup history
+    // ------------------------------------------------------------
+
+    private void refreshNotificationBackupHistory() {
+        refreshNotificationBackupHistory(false);
+    }
+
+    private void refreshNotificationBackupHistory(boolean forceRender) {
+        if (notificationBackupHistoryList == null) {
+            return;
+        }
+        if (forceRender) {
+            pendingBackupHistoryForce = true;
+        }
+        if (backupHistoryRefreshInFlight) {
+            pendingBackupHistoryRefresh = true;
+            return;
+        }
+        backupHistoryRefreshInFlight = true;
+        final boolean force = pendingBackupHistoryForce;
+        pendingBackupHistoryForce = false;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final List<NotificationBackupHistoryStore.Entry> all =
+                        NotificationBackupHistoryStore.read(MainActivity.this);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        backupHistoryRefreshInFlight = false;
+                        applyNotificationBackupHistory(all, force);
+                        if (pendingBackupHistoryRefresh) {
+                            pendingBackupHistoryRefresh = false;
+                            refreshNotificationBackupHistory(false);
+                        }
+                    }
+                });
+            }
+        }, "SystemManagerBackupHistory").start();
+    }
+
+    private void applyNotificationBackupHistory(List<NotificationBackupHistoryStore.Entry> allEntries,
+                                                boolean forceRender) {
+        if (notificationBackupHistoryList == null) {
+            return;
+        }
+        int count = allEntries.size();
+        notificationBackupHistorySection.setVisibility(count > 0 ? View.VISIBLE : View.GONE);
+        Set<String> present = new HashSet<>();
+        for (NotificationBackupHistoryStore.Entry entry : allEntries) {
+            present.add(entry.id);
+        }
+        expandedBackupHistoryIds.retainAll(present);
+
+        int totalPages = Math.max(1, (count + NOTIFICATION_HISTORY_PAGE_SIZE - 1) / NOTIFICATION_HISTORY_PAGE_SIZE);
+        if (notificationBackupHistoryPage > totalPages - 1) {
+            notificationBackupHistoryPage = totalPages - 1;
+        }
+        if (notificationBackupHistoryPage < 0) {
+            notificationBackupHistoryPage = 0;
+        }
+        int start = notificationBackupHistoryPage * NOTIFICATION_HISTORY_PAGE_SIZE;
+        int end = Math.min(start + NOTIFICATION_HISTORY_PAGE_SIZE, count);
+        List<NotificationBackupHistoryStore.Entry> entries = start < end
+                ? allEntries.subList(start, end)
+                : new ArrayList<NotificationBackupHistoryStore.Entry>();
+        updateBackupHistoryPagination(count, totalPages);
+
+        String renderKey = notificationBackupHistoryPage + "@" + backupHistoryRenderKey(entries, count);
+        if (!forceRender && renderKey.equals(renderedBackupHistoryKey)) {
+            return;
+        }
+        notificationBackupHistoryList.removeAllViews();
+        for (NotificationBackupHistoryStore.Entry entry : entries) {
+            addBackupHistoryEntry(entry);
+        }
+        renderedBackupHistoryKey = renderKey;
+    }
+
+    private void updateBackupHistoryPagination(int count, int totalPages) {
+        if (notificationBackupHistoryPageRow == null) {
+            return;
+        }
+        if (totalPages <= 1) {
+            notificationBackupHistoryPageRow.setVisibility(View.GONE);
+            return;
+        }
+        notificationBackupHistoryPageRow.setVisibility(View.VISIBLE);
+        int start = notificationBackupHistoryPage * NOTIFICATION_HISTORY_PAGE_SIZE + 1;
+        int end = Math.min(start + NOTIFICATION_HISTORY_PAGE_SIZE - 1, count);
+        notificationBackupHistoryPageLabel.setText("Page " + (notificationBackupHistoryPage + 1) + " of " + totalPages
+                + "\n" + start + "–" + end + " of " + count);
+        applyButtonState(notificationBackupHistoryPrevButton, notificationBackupHistoryPage > 0,
+                COLOR_NEUTRAL_CONTAINER, COLOR_NEUTRAL_ON_CONTAINER);
+        applyButtonState(notificationBackupHistoryNextButton, notificationBackupHistoryPage < totalPages - 1,
+                COLOR_NEUTRAL_CONTAINER, COLOR_NEUTRAL_ON_CONTAINER);
+    }
+
+    /** Brings the History's heading to the top of the page, as a page turn does in Notification History. */
+    private void scrollToNotificationBackupHistory() {
+        Panel page = pagesById.get("notification_backup");
+        final ScrollView sv = page == null ? null : page.scroll;
+        final View historySection = notificationBackupHistorySection;
+        if (sv == null || historySection == null) {
+            return;
+        }
+        sv.post(new Runnable() {
+            @Override
+            public void run() {
+                sv.smoothScrollTo(0, Math.max(0, historySection.getTop()));
+            }
+        });
+    }
+
+    private String backupHistoryRenderKey(List<NotificationBackupHistoryStore.Entry> entries, int totalCount) {
+        StringBuilder key = new StringBuilder(16 + entries.size() * 64);
+        key.append(totalCount);
+        for (NotificationBackupHistoryStore.Entry entry : entries) {
+            key.append('|')
+                    .append(entry.id)
+                    .append(':')
+                    .append(entry.state)
+                    .append(':')
+                    .append(entry.imageFileName);
+        }
+        return key.toString();
+    }
+
+    private void clearNotificationBackupHistory() {
+        expandedBackupHistoryIds.clear();
+        renderedBackupHistoryKey = null;
+        for (String cached : notificationImageCache.snapshot().keySet()) {
+            if (cached.startsWith(NotificationBackupHistoryStore.IMAGE_PREFIX)) {
+                notificationImageCache.remove(cached);
+            }
+        }
+        // The store says when it is done, and the page redraws then.
+        NotificationBackupHistoryStore.clear(this);
+        LogStore.append(this, "ui", "Notification backup history cleared");
+        Toast.makeText(this, "Backup history cleared from this phone", Toast.LENGTH_SHORT).show();
+    }
+
     private void refreshVolumeControlPanel() {
         if (volumeControlPill == null) {
             return;
@@ -3169,28 +3379,17 @@ public final class MainActivity extends Activity {
             item.addView(body, topMarginParams(5));
         }
 
-        Bitmap image = decodeHistoryImage(entry);
-        if (image != null) {
-            AspectImageView imageView = new AspectImageView(this);
-            imageView.setImageBitmap(image);
-            imageView.setBackground(roundedFill(COLOR_FIELD_BG, FIELD_CORNER, 1, COLOR_BORDER));
-            item.addView(imageView, topMarginParams(10));
-
-            LinearLayout imageActions = newRow();
-            item.addView(imageActions, topMarginParams(10));
-            addRowButton(imageActions, tonalButton("Save", R.drawable.ic_download, new View.OnClickListener() {
-                @Override
-                public void onClick(View view) {
-                    saveNotificationImage(entry);
-                }
-            }));
-            addRowButton(imageActions, tonalButton("Share", R.drawable.ic_send, new View.OnClickListener() {
-                @Override
-                public void onClick(View view) {
-                    shareNotificationImage(entry);
-                }
-            }));
-        }
+        addHistoryPicture(item, decodeHistoryImage(entry), new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                saveNotificationImage(entry);
+            }
+        }, new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                shareNotificationImage(entry);
+            }
+        });
 
         setHistorySwipeToClear(item, entry);
         LinearLayout.LayoutParams itemLp = matchWrapParams();
@@ -3198,6 +3397,213 @@ public final class MainActivity extends Activity {
             itemLp.topMargin = dp(10);
         }
         notificationHistoryList.addView(item, itemLp);
+    }
+
+    /** A history card's picture, card-wide, with Save and Share under it. */
+    private void addHistoryPicture(LinearLayout item, Bitmap image, View.OnClickListener save,
+                                   View.OnClickListener share) {
+        if (image == null) {
+            return;
+        }
+        AspectImageView imageView = new AspectImageView(this);
+        imageView.setImageBitmap(image);
+        imageView.setBackground(roundedFill(COLOR_FIELD_BG, FIELD_CORNER, 1, COLOR_BORDER));
+        item.addView(imageView, topMarginParams(10));
+
+        LinearLayout imageActions = newRow();
+        item.addView(imageActions, topMarginParams(10));
+        addRowButton(imageActions, tonalButton("Save", R.drawable.ic_download, save));
+        addRowButton(imageActions, tonalButton("Share", R.drawable.ic_send, share));
+    }
+
+    /**
+     * A Notification Backup History card. Collapsed it is Notification History's card: the
+     * app in place of the source, the time, the title and up to three lines. Tapping it opens
+     * what the notification showed expanded (every message with who sent it, the full text
+     * with its line breaks); a chevron by the time appears when there is more to see. The
+     * header also carries the notification's sub text, and the time says when a notification
+     * has not reached the server yet.
+     */
+    private void addBackupHistoryEntry(final NotificationBackupHistoryStore.Entry entry) {
+        LinearLayout item = newColumn();
+        item.setPadding(dp(15), dp(13), dp(15), dp(14));
+        item.setBackground(Ui.roundedFill(COLOR_SURFACE, dp(18), dp(1), COLOR_BORDER));
+        Ui.elevate(item, 1f);
+
+        LinearLayout meta = newRow();
+        item.addView(meta, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView source = historyText(entry.source.toUpperCase(Locale.US), 10.5f, COLOR_PRIMARY, true);
+        source.setLetterSpacing(0.1f);
+        source.setSingleLine(true);
+        source.setEllipsize(TextUtils.TruncateAt.END);
+        if (hasText(entry.subText)) {
+            source.setMaxWidth(dp(150));
+            meta.addView(source, inRow(meta, ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 0f));
+            TextView sub = historyText("·  " + entry.subText, 11.5f, COLOR_TEXT_FAINT, false);
+            sub.setSingleLine(true);
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams subLp = inRow(meta, 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            subLp.leftMargin = dp(6);
+            meta.addView(sub, subLp);
+        } else {
+            meta.addView(source, inRow(meta, 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+
+        TextView time = historyText(backupHistoryTime(entry), 11.5f,
+                entry.dropped() ? COLOR_BAD : COLOR_TEXT_FAINT, false);
+        time.setSingleLine(true);
+        meta.addView(time, inRow(meta, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0f));
+
+        final ImageView chevron = Ui.icon(this, R.drawable.ic_chevron_right, 16, COLOR_TEXT_FAINT);
+        chevron.setVisibility(View.GONE);
+        LinearLayout.LayoutParams chevronLp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        chevronLp.leftMargin = dp(4);
+        meta.addView(chevron, chevronLp);
+
+        final TextView title = historyText("", 15, COLOR_TEXT, true);
+        item.addView(title, topMarginParams(8));
+
+        final TextView body = historyText("", 13, COLOR_TEXT_DIM, false);
+        body.setLineSpacing(0, 1.2f);
+        item.addView(body, topMarginParams(5));
+
+        addHistoryPicture(item, decodeCachedImage(NotificationBackupHistoryStore.imageFile(this, entry),
+                entry.imageFileName), new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                saveImageFile(NotificationBackupHistoryStore.imageFile(MainActivity.this, entry),
+                        historyImageFileName(backupHistoryTitle(entry, false), entry.timestampMillis),
+                        entry.source);
+            }
+        }, new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                shareImageFile(NotificationBackupHistoryStore.imageFile(MainActivity.this, entry), entry.source);
+            }
+        });
+
+        final boolean[] expanded = {expandedBackupHistoryIds.contains(entry.id)};
+        showBackupHistoryText(entry, expanded[0], title, body, chevron);
+        // Whether a collapsed card hides anything depends on its width, so it is decided
+        // after each layout (the first one, and again when the screen turns).
+        item.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View view, int left, int top, int right, int bottom,
+                                       int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                final int visibility = expanded[0] || backupHistoryHasMore(entry)
+                        || ellipsized(title) || ellipsized(body) ? View.VISIBLE : View.GONE;
+                if (chevron.getVisibility() != visibility) {
+                    chevron.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            chevron.setVisibility(visibility);
+                        }
+                    });
+                }
+            }
+        });
+
+        setSwipeToClear(item, new Runnable() {
+            @Override
+            public void run() {
+                notificationImageCache.remove(entry.imageFileName);
+                expandedBackupHistoryIds.remove(entry.id);
+                // Redraw when the store reports back, even if the entry was already gone.
+                renderedBackupHistoryKey = null;
+                NotificationBackupHistoryStore.removeById(MainActivity.this, entry.id);
+            }
+        }, new Runnable() {
+            @Override
+            public void run() {
+                if (!expanded[0] && chevron.getVisibility() != View.VISIBLE) {
+                    return;
+                }
+                expanded[0] = !expanded[0];
+                if (expanded[0]) {
+                    expandedBackupHistoryIds.add(entry.id);
+                } else {
+                    expandedBackupHistoryIds.remove(entry.id);
+                }
+                showBackupHistoryText(entry, expanded[0], title, body, chevron);
+            }
+        });
+
+        LinearLayout.LayoutParams itemLp = matchWrapParams();
+        if (notificationBackupHistoryList.getChildCount() > 0) {
+            itemLp.topMargin = dp(10);
+        }
+        notificationBackupHistoryList.addView(item, itemLp);
+    }
+
+    private void showBackupHistoryText(NotificationBackupHistoryStore.Entry entry, boolean expanded,
+                                       TextView title, TextView body, ImageView chevron) {
+        title.setText(backupHistoryTitle(entry, expanded));
+        title.setMaxLines(expanded ? Integer.MAX_VALUE : 2);
+        title.setEllipsize(expanded ? null : TextUtils.TruncateAt.END);
+        String detail = backupHistoryDetail(entry, expanded);
+        body.setText(detail);
+        body.setVisibility(hasText(detail) ? View.VISIBLE : View.GONE);
+        body.setMaxLines(expanded ? Integer.MAX_VALUE : 3);
+        body.setEllipsize(expanded ? null : TextUtils.TruncateAt.END);
+        chevron.setRotation(expanded ? -90f : 90f);
+        chevron.setContentDescription(expanded ? "Show less" : "Show more");
+    }
+
+    private String backupHistoryTitle(NotificationBackupHistoryStore.Entry entry, boolean expanded) {
+        if (expanded && hasText(entry.bigTitle)) {
+            return entry.bigTitle;
+        }
+        if (hasText(entry.title)) {
+            return entry.title;
+        }
+        if (hasText(entry.text)) {
+            return entry.text;
+        }
+        if (hasText(entry.bigTitle)) {
+            return entry.bigTitle;
+        }
+        return "Notification";
+    }
+
+    private String backupHistoryDetail(NotificationBackupHistoryStore.Entry entry, boolean expanded) {
+        if (expanded && hasText(entry.body)) {
+            return entry.body;
+        }
+        return hasText(entry.title) ? entry.text : "";
+    }
+
+    /** True when the expanded card says something the collapsed one does not. */
+    private boolean backupHistoryHasMore(NotificationBackupHistoryStore.Entry entry) {
+        return hasText(entry.bigTitle)
+                || (hasText(entry.body) && !entry.body.equals(backupHistoryDetail(entry, false)));
+    }
+
+    private String backupHistoryTime(NotificationBackupHistoryStore.Entry entry) {
+        String time = formatHistoryTime(entry.timestampMillis);
+        if (entry.queued()) {
+            return "Queued · " + time;
+        }
+        if (entry.dropped()) {
+            return "Not sent · " + time;
+        }
+        return time;
+    }
+
+    /** True when a line-limited text view cut its text short. */
+    private static boolean ellipsized(TextView view) {
+        if (view.getVisibility() != View.VISIBLE) {
+            return false;
+        }
+        Layout layout = view.getLayout();
+        if (layout == null) {
+            return false;
+        }
+        int lines = layout.getLineCount();
+        return lines > 0 && layout.getEllipsisCount(lines - 1) > 0;
     }
 
     private void addHistoryEmptyRow(String text) {
@@ -3251,17 +3657,20 @@ public final class MainActivity extends Activity {
     }
 
     private Bitmap decodeHistoryImage(NotificationHistoryStore.Entry entry) {
-        File file = NotificationHistoryStore.imageFile(this, entry);
+        return decodeCachedImage(NotificationHistoryStore.imageFile(this, entry), entry.imageFileName);
+    }
+
+    private Bitmap decodeCachedImage(File file, String cacheKey) {
         if (file == null) {
             return null;
         }
 
-        Bitmap cached = notificationImageCache.get(entry.imageFileName);
+        Bitmap cached = notificationImageCache.get(cacheKey);
         if (cached != null && !cached.isRecycled()) {
             return cached;
         }
         if (cached != null) {
-            notificationImageCache.remove(entry.imageFileName);
+            notificationImageCache.remove(cacheKey);
         }
 
         BitmapFactory.Options bounds = new BitmapFactory.Options();
@@ -3280,18 +3689,21 @@ public final class MainActivity extends Activity {
         options.inSampleSize = sampleSize(bounds.outWidth, targetWidth);
         Bitmap decoded = BitmapFactory.decodeFile(file.getAbsolutePath(), options);
         if (decoded != null) {
-            notificationImageCache.put(entry.imageFileName, decoded);
+            notificationImageCache.put(cacheKey, decoded);
         }
         return decoded;
     }
 
     private void shareNotificationImage(NotificationHistoryStore.Entry entry) {
-        File file = NotificationHistoryStore.imageFile(this, entry);
+        shareImageFile(NotificationHistoryStore.imageFile(this, entry), entry.source);
+    }
+
+    private void shareImageFile(File file, String source) {
         if (file == null) {
             Toast.makeText(this, "Image is no longer available", Toast.LENGTH_LONG).show();
             return;
         }
-        Uri uri = NotificationImageProvider.uriFor(entry.imageFileName);
+        Uri uri = NotificationImageProvider.uriFor(file.getName());
         Intent share = new Intent(Intent.ACTION_SEND);
         share.setType(NotificationImageProvider.mimeOf(file));
         share.putExtra(Intent.EXTRA_STREAM, uri);
@@ -3301,7 +3713,7 @@ public final class MainActivity extends Activity {
         share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
             startActivity(Intent.createChooser(share, "Share image"));
-            LogStore.append(this, "history", "Notification image shared source=" + entry.source);
+            LogStore.append(this, "history", "Notification image shared source=" + source);
         } catch (RuntimeException e) {
             LogStore.append(this, "history", "Notification image share failed: " + e.getMessage());
             Toast.makeText(this, "Could not share image", Toast.LENGTH_LONG).show();
@@ -3309,30 +3721,38 @@ public final class MainActivity extends Activity {
     }
 
     private void saveNotificationImage(NotificationHistoryStore.Entry entry) {
-        File file = NotificationHistoryStore.imageFile(this, entry);
+        saveImageFile(NotificationHistoryStore.imageFile(this, entry),
+                historyImageFileName(hasText(entry.title) ? entry.title : entry.message, entry.timestampMillis),
+                entry.source);
+    }
+
+    private void saveImageFile(File file, String suggestedName, String source) {
         if (file == null) {
             Toast.makeText(this, "Image is no longer available", Toast.LENGTH_LONG).show();
             return;
         }
-        pendingImageSaveEntry = entry;
+        pendingImageSaveFile = file;
+        pendingImageSaveSource = source;
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("image/jpeg");
-        intent.putExtra(Intent.EXTRA_TITLE, historyImageFileName(entry));
+        intent.putExtra(Intent.EXTRA_TITLE, suggestedName);
         try {
             startActivityForResult(intent, REQUEST_SAVE_NOTIFICATION_IMAGE);
         } catch (RuntimeException e) {
-            pendingImageSaveEntry = null;
+            pendingImageSaveFile = null;
+            pendingImageSaveSource = null;
             LogStore.append(this, "history", "Notification image save picker failed: " + e.getMessage());
             Toast.makeText(this, "Could not open image save picker", Toast.LENGTH_LONG).show();
         }
     }
 
     private void handleNotificationImageSave(Uri uri) {
-        NotificationHistoryStore.Entry entry = pendingImageSaveEntry;
-        pendingImageSaveEntry = null;
-        File file = NotificationHistoryStore.imageFile(this, entry);
-        if (file == null) {
+        File file = pendingImageSaveFile;
+        String source = pendingImageSaveSource;
+        pendingImageSaveFile = null;
+        pendingImageSaveSource = null;
+        if (file == null || !file.isFile()) {
             Toast.makeText(this, "Image is no longer available", Toast.LENGTH_LONG).show();
             return;
         }
@@ -3347,7 +3767,7 @@ public final class MainActivity extends Activity {
                 output.write(buffer, 0, read);
             }
             output.flush();
-            LogStore.append(this, "history", "Notification image saved source=" + entry.source);
+            LogStore.append(this, "history", "Notification image saved source=" + source);
             Toast.makeText(this, "Image saved", Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
             LogStore.append(this, "history", "Notification image save failed: " + e.getMessage());
@@ -3355,9 +3775,8 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private String historyImageFileName(NotificationHistoryStore.Entry entry) {
-        String label = hasText(entry.title) ? entry.title : entry.message;
-        label = label == null ? "" : label.toLowerCase(Locale.US).replaceAll("[^a-z0-9]+", "-");
+    private String historyImageFileName(String title, long timestampMillis) {
+        String label = title == null ? "" : title.toLowerCase(Locale.US).replaceAll("[^a-z0-9]+", "-");
         label = label.replaceAll("^-+|-+$", "");
         if (label.length() > 36) {
             label = label.substring(0, 36).replaceAll("-+$", "");
@@ -3366,7 +3785,7 @@ public final class MainActivity extends Activity {
             label = "notification";
         }
         String timestamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
-                .format(new Date(entry.timestampMillis > 0L ? entry.timestampMillis : System.currentTimeMillis()));
+                .format(new Date(timestampMillis > 0L ? timestampMillis : System.currentTimeMillis()));
         return "system-manager-" + timestamp + "-" + label + ".jpg";
     }
 
@@ -3395,6 +3814,29 @@ public final class MainActivity extends Activity {
     }
 
     private void setHistorySwipeToClear(final View item, final NotificationHistoryStore.Entry entry) {
+        setSwipeToClear(item, new Runnable() {
+            @Override
+            public void run() {
+                notificationImageCache.remove(entry.imageFileName);
+                NotificationHistoryStore.remove(MainActivity.this, entry);
+                refreshNotificationHistory();
+            }
+        }, null);
+    }
+
+    /**
+     * A history card that a sideways swipe clears; {@code onTap}, when given, runs on a
+     * tap that did not move (and is the card's click action for accessibility services).
+     */
+    private void setSwipeToClear(final View item, final Runnable onCleared, final Runnable onTap) {
+        if (onTap != null) {
+            item.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View view) {
+                    onTap.run();
+                }
+            });
+        }
         final float[] startX = new float[1];
         final float[] startY = new float[1];
         final boolean[] swiping = new boolean[1];
@@ -3435,17 +3877,14 @@ public final class MainActivity extends Activity {
                                 .translationX(targetX)
                                 .alpha(0f)
                                 .setDuration(150)
-                                .withEndAction(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        notificationImageCache.remove(entry.imageFileName);
-                                        NotificationHistoryStore.remove(MainActivity.this, entry);
-                                        refreshNotificationHistory();
-                                    }
-                                })
+                                .withEndAction(onCleared)
                                 .start();
                     } else {
                         view.animate().translationX(0f).alpha(1f).setDuration(140).start();
+                        if (onTap != null && event.getAction() == MotionEvent.ACTION_UP && !swiping[0]
+                                && Math.abs(dx) < dp(10) && Math.abs(dy) < dp(10)) {
+                            view.performClick();
+                        }
                     }
                     swiping[0] = false;
                     return true;
@@ -3991,12 +4430,7 @@ public final class MainActivity extends Activity {
     private LinearLayout section(LinearLayout container, String title) {
         boolean titled = title != null && !title.isEmpty();
         if (titled) {
-            TextView header = Ui.caps(this, title);
-            header.setPadding(dp(4), 0, dp(4), 0);
-            LinearLayout.LayoutParams headerLp = matchWrapParams();
-            headerLp.topMargin = dp(22);
-            headerLp.bottomMargin = dp(10);
-            container.addView(header, headerLp);
+            addSectionHeading(container, title);
         }
         LinearLayout card = newColumn();
         card.setBackground(roundedFill(COLOR_SURFACE, SECTION_CORNER, 1, COLOR_BORDER));
@@ -4008,6 +4442,16 @@ public final class MainActivity extends Activity {
         }
         container.addView(card, cardLp);
         return card;
+    }
+
+    /** The heading above a section's card. */
+    private void addSectionHeading(LinearLayout container, String title) {
+        TextView header = Ui.caps(this, title);
+        header.setPadding(dp(4), 0, dp(4), 0);
+        LinearLayout.LayoutParams headerLp = matchWrapParams();
+        headerLp.topMargin = dp(22);
+        headerLp.bottomMargin = dp(10);
+        container.addView(header, headerLp);
     }
 
     /** A section card without padding, for lists whose rows bring their own. */
@@ -5153,11 +5597,16 @@ public final class MainActivity extends Activity {
         notificationBackupReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                refreshNotificationBackupStatus();
+                if (NotificationBackupHistoryStore.ACTION_CHANGED.equals(intent.getAction())) {
+                    refreshNotificationBackupHistory();
+                } else {
+                    refreshNotificationBackupStatus();
+                }
             }
         };
         IntentFilter filter = new IntentFilter(NotificationBackupStateStore.ACTION_STATE_CHANGED);
         filter.addAction(NotificationBackupStore.ACTION_CHANGED);
+        filter.addAction(NotificationBackupHistoryStore.ACTION_CHANGED);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(notificationBackupReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
@@ -7478,6 +7927,7 @@ public final class MainActivity extends Activity {
                         }
                         if (resultFailure == null && restoreResult != null) {
                             renderedNotificationHistoryKey = null;
+                            renderedBackupHistoryKey = null;
                             notificationImageCache.evictAll();
                             LogStore.append(MainActivity.this, "backup",
                                     "Restore completed files=" + restoreResult.fileCount
@@ -7486,6 +7936,7 @@ public final class MainActivity extends Activity {
                             Toast.makeText(MainActivity.this, "Backup restored",
                                     Toast.LENGTH_SHORT).show();
                             refreshNotificationHistory();
+                            refreshNotificationBackupHistory();
                         } else {
                             String detail = operationFailureMessage(resultFailure, "Restore failed");
                             LogStore.append(MainActivity.this, "backup", "Restore failed: " + detail);
@@ -7849,7 +8300,8 @@ public final class MainActivity extends Activity {
         }
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             if (requestCode == REQUEST_SAVE_NOTIFICATION_IMAGE) {
-                pendingImageSaveEntry = null;
+                pendingImageSaveFile = null;
+                pendingImageSaveSource = null;
             }
             if (requestCode == REQUEST_IMPORT_VPN_CERT) {
                 pendingVpnCertSlot = null;
@@ -7985,6 +8437,18 @@ public final class MainActivity extends Activity {
                     scrollNotificationHistoryToTop();
                 } else if ("clear_notification_history".equals(command)) {
                     clearNotificationHistory();
+                } else if ("refresh_backup_history".equals(command)) {
+                    refreshNotificationBackupHistory(true);
+                } else if ("backup_history_prev".equals(command)) {
+                    notificationBackupHistoryPage--;
+                    refreshNotificationBackupHistory(true);
+                    scrollToNotificationBackupHistory();
+                } else if ("backup_history_next".equals(command)) {
+                    notificationBackupHistoryPage++;
+                    refreshNotificationBackupHistory(true);
+                    scrollToNotificationBackupHistory();
+                } else if ("clear_backup_history".equals(command)) {
+                    clearNotificationBackupHistory();
                 } else if ("refresh_log".equals(command)) {
                     refreshStatusAndLog();
                 } else if ("clear_log".equals(command)) {

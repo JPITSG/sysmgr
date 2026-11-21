@@ -67,14 +67,29 @@ public final class HighPriorityNotificationListener extends NotificationListener
             LogStore.append(this, "notification", "Backup skipped duplicate within window title=" + payload.shortTitle());
             return;
         }
+        JSONObject record;
         try {
-            JSONObject record = NotificationBackup.buildRecord(this, sbn, payload, isSysmgr);
+            record = NotificationBackup.buildRecord(this, sbn, payload, isSysmgr);
             NotificationBackupStore.enqueue(this, record);
             LogStore.append(this, "notification", "Backup queued package=" + packageName
                     + " title=" + payload.shortTitle());
-            RemoteLinkManager.flushBackups(this);
         } catch (Exception e) {
             LogStore.append(this, "notification", "Backup enqueue failed: "
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return;
+        }
+        // The page's History keeps what the notification showed; the record above is
+        // what the server gets. A failure here must never cost the backup itself.
+        try {
+            NotificationBackupHistoryStore.recordQueued(this, record, NotificationDetails.extract(sbn, payload));
+        } catch (RuntimeException e) {
+            LogStore.append(this, "notification", "Backup history not recorded: "
+                    + e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+        try {
+            RemoteLinkManager.flushBackups(this);
+        } catch (RuntimeException e) {
+            LogStore.append(this, "notification", "Backup send not started: "
                     + e.getClass().getSimpleName() + ": " + e.getMessage());
         }
     }

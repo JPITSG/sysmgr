@@ -570,6 +570,8 @@ public final class RemoteLinkService extends Service {
             if (NotificationBackupStore.remove(this, key)) {
                 NotificationBackupStateStore.recordSuccessfulSend(this);
             }
+            // Stored (or already held, for a retry): either way the server has it.
+            NotificationBackupHistoryStore.markSent(this, key);
             NotificationBackupStateStore.setServerAvailable(this, true);
         } else if ("store-not-configured".equals(reason)) {
             // Server has Notification Backup turned off. Keep the record queued and
