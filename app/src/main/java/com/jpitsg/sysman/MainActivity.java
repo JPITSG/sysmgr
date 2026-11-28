@@ -58,6 +58,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.InputMethodManager;
@@ -78,10 +79,8 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.URI;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -451,6 +450,9 @@ public final class MainActivity extends Activity {
     private boolean autoUpgradeCheckPending;
     private String renderedNotificationHistoryKey;
     private String renderedBackupHistoryKey;
+    /** The whole lists last shown (every page), so the picture viewer can move through them all. */
+    private List<NotificationHistoryStore.Entry> notificationHistoryEntries = new ArrayList<>();
+    private List<NotificationBackupHistoryStore.Entry> backupHistoryEntries = new ArrayList<>();
     /** Backup History cards the user opened; they stay open when the list redraws. */
     private final Set<String> expandedBackupHistoryIds = new HashSet<>();
     private final LruCache<String, Bitmap> notificationImageCache =
@@ -2303,6 +2305,7 @@ public final class MainActivity extends Activity {
     }
 
     private void applyNotificationHistory(List<NotificationHistoryStore.Entry> allEntries, boolean forceRender) {
+        notificationHistoryEntries = allEntries;
         int count = allEntries.size();
         setPillState(
                 notificationHistoryPill,
@@ -2448,6 +2451,7 @@ public final class MainActivity extends Activity {
 
     private void applyNotificationBackupHistory(List<NotificationBackupHistoryStore.Entry> allEntries,
                                                 boolean forceRender) {
+        backupHistoryEntries = allEntries;
         if (notificationBackupHistoryList == null) {
             return;
         }
@@ -3379,7 +3383,7 @@ public final class MainActivity extends Activity {
             item.addView(body, topMarginParams(5));
         }
 
-        addHistoryPicture(item, decodeHistoryImage(entry), new View.OnClickListener() {
+        View picture = addHistoryPicture(item, decodeHistoryImage(entry), new View.OnClickListener() {
             @Override
             public void onClick(View view) {
                 saveNotificationImage(entry);
@@ -3391,7 +3395,7 @@ public final class MainActivity extends Activity {
             }
         });
 
-        setHistorySwipeToClear(item, entry);
+        setHistorySwipeToClear(item, entry, picture);
         LinearLayout.LayoutParams itemLp = matchWrapParams();
         if (notificationHistoryList.getChildCount() > 0) {
             itemLp.topMargin = dp(10);
@@ -3399,11 +3403,11 @@ public final class MainActivity extends Activity {
         notificationHistoryList.addView(item, itemLp);
     }
 
-    /** A history card's picture, card-wide, with Save and Share under it. */
-    private void addHistoryPicture(LinearLayout item, Bitmap image, View.OnClickListener save,
+    /** A history card's picture, card-wide, with Save and Share under it. Returns the picture, if any. */
+    private View addHistoryPicture(LinearLayout item, Bitmap image, View.OnClickListener save,
                                    View.OnClickListener share) {
         if (image == null) {
-            return;
+            return null;
         }
         AspectImageView imageView = new AspectImageView(this);
         imageView.setImageBitmap(image);
@@ -3414,6 +3418,7 @@ public final class MainActivity extends Activity {
         item.addView(imageActions, topMarginParams(10));
         addRowButton(imageActions, tonalButton("Save", R.drawable.ic_download, save));
         addRowButton(imageActions, tonalButton("Share", R.drawable.ic_send, share));
+        return imageView;
     }
 
     /**
@@ -3471,7 +3476,7 @@ public final class MainActivity extends Activity {
         body.setLineSpacing(0, 1.2f);
         item.addView(body, topMarginParams(5));
 
-        addHistoryPicture(item, decodeCachedImage(NotificationBackupHistoryStore.imageFile(this, entry),
+        View picture = addHistoryPicture(item, decodeCachedImage(NotificationBackupHistoryStore.imageFile(this, entry),
                 entry.imageFileName), new View.OnClickListener() {
             @Override
             public void onClick(View view) {
@@ -3529,6 +3534,11 @@ public final class MainActivity extends Activity {
                     expandedBackupHistoryIds.remove(entry.id);
                 }
                 showBackupHistoryText(entry, expanded[0], title, body, chevron);
+            }
+        }, picture, new Runnable() {
+            @Override
+            public void run() {
+                openBackupHistoryViewer(entry);
             }
         });
 
@@ -3703,16 +3713,8 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, "Image is no longer available", Toast.LENGTH_LONG).show();
             return;
         }
-        Uri uri = NotificationImageProvider.uriFor(file.getName());
-        Intent share = new Intent(Intent.ACTION_SEND);
-        share.setType(NotificationImageProvider.mimeOf(file));
-        share.putExtra(Intent.EXTRA_STREAM, uri);
-        // ClipData (with the read grant) lets the system share sheet render the
-        // image preview; without it some OEM sheets show a placeholder "?".
-        share.setClipData(ClipData.newUri(getContentResolver(), "Notification image", uri));
-        share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
-            startActivity(Intent.createChooser(share, "Share image"));
+            startActivity(NotificationImages.shareChooser(this, file));
             LogStore.append(this, "history", "Notification image shared source=" + source);
         } catch (RuntimeException e) {
             LogStore.append(this, "history", "Notification image share failed: " + e.getMessage());
@@ -3733,12 +3735,8 @@ public final class MainActivity extends Activity {
         }
         pendingImageSaveFile = file;
         pendingImageSaveSource = source;
-        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("image/jpeg");
-        intent.putExtra(Intent.EXTRA_TITLE, suggestedName);
         try {
-            startActivityForResult(intent, REQUEST_SAVE_NOTIFICATION_IMAGE);
+            startActivityForResult(NotificationImages.saveRequest(file, suggestedName), REQUEST_SAVE_NOTIFICATION_IMAGE);
         } catch (RuntimeException e) {
             pendingImageSaveFile = null;
             pendingImageSaveSource = null;
@@ -3756,17 +3754,8 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, "Image is no longer available", Toast.LENGTH_LONG).show();
             return;
         }
-        try (InputStream input = new FileInputStream(file);
-             OutputStream output = getContentResolver().openOutputStream(uri, "w")) {
-            if (output == null) {
-                throw new IllegalStateException("Output stream unavailable");
-            }
-            byte[] buffer = new byte[16 * 1024];
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-                output.write(buffer, 0, read);
-            }
-            output.flush();
+        try {
+            NotificationImages.copy(this, file, uri);
             LogStore.append(this, "history", "Notification image saved source=" + source);
             Toast.makeText(this, "Image saved", Toast.LENGTH_SHORT).show();
         } catch (Exception e) {
@@ -3813,7 +3802,8 @@ public final class MainActivity extends Activity {
         return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(timestampMillis));
     }
 
-    private void setHistorySwipeToClear(final View item, final NotificationHistoryStore.Entry entry) {
+    private void setHistorySwipeToClear(final View item, final NotificationHistoryStore.Entry entry,
+                                        View picture) {
         setSwipeToClear(item, new Runnable() {
             @Override
             public void run() {
@@ -3821,14 +3811,43 @@ public final class MainActivity extends Activity {
                 NotificationHistoryStore.remove(MainActivity.this, entry);
                 refreshNotificationHistory();
             }
-        }, null);
+        }, null, picture, new Runnable() {
+            @Override
+            public void run() {
+                openNotificationHistoryViewer(entry);
+            }
+        });
     }
 
     /**
      * A history card that a sideways swipe clears; {@code onTap}, when given, runs on a
      * tap that did not move (and is the card's click action for accessibility services).
+     * A tap on {@code picture} runs {@code onPictureTap} instead. The picture is not made
+     * clickable itself, so a swipe that starts on it still clears the card.
      */
-    private void setSwipeToClear(final View item, final Runnable onCleared, final Runnable onTap) {
+    private void setSwipeToClear(final View item, final Runnable onCleared, final Runnable onTap,
+                                 final View picture, final Runnable onPictureTap) {
+        if (picture != null && onPictureTap != null) {
+            picture.setContentDescription("Picture. Open full screen");
+            picture.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            picture.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                @Override
+                public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
+                    super.onInitializeAccessibilityNodeInfo(host, info);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+                    info.setClickable(true);
+                }
+
+                @Override
+                public boolean performAccessibilityAction(View host, int action, Bundle args) {
+                    if (action == AccessibilityNodeInfo.ACTION_CLICK) {
+                        onPictureTap.run();
+                        return true;
+                    }
+                    return super.performAccessibilityAction(host, action, args);
+                }
+            });
+        }
         if (onTap != null) {
             item.setOnClickListener(new View.OnClickListener() {
                 @Override
@@ -3850,12 +3869,18 @@ public final class MainActivity extends Activity {
                     startY[0] = event.getRawY();
                     swiping[0] = false;
                     view.animate().cancel();
+                    if (onPicture(picture, event)) {
+                        picture.setAlpha(0.8f);
+                    }
                     return true;
                 }
                 if (event.getAction() == MotionEvent.ACTION_MOVE) {
                     if (!swiping[0] && Math.abs(dx) > dp(10) && Math.abs(dx) > Math.abs(dy) * 1.3f) {
                         swiping[0] = true;
                         view.getParent().requestDisallowInterceptTouchEvent(true);
+                    }
+                    if (picture != null && (swiping[0] || Math.abs(dx) > dp(10) || Math.abs(dy) > dp(10))) {
+                        picture.setAlpha(1f);
                     }
                     if (swiping[0]) {
                         float maxTranslation = view.getWidth() * 0.65f;
@@ -3871,6 +3896,9 @@ public final class MainActivity extends Activity {
                 }
                 if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
                     view.getParent().requestDisallowInterceptTouchEvent(false);
+                    if (picture != null) {
+                        picture.setAlpha(1f);
+                    }
                     if (swiping[0] && Math.abs(dx) > dp(96)) {
                         float targetX = dx > 0 ? view.getWidth() : -view.getWidth();
                         view.animate()
@@ -3881,8 +3909,11 @@ public final class MainActivity extends Activity {
                                 .start();
                     } else {
                         view.animate().translationX(0f).alpha(1f).setDuration(140).start();
-                        if (onTap != null && event.getAction() == MotionEvent.ACTION_UP && !swiping[0]
-                                && Math.abs(dx) < dp(10) && Math.abs(dy) < dp(10)) {
+                        boolean tap = event.getAction() == MotionEvent.ACTION_UP && !swiping[0]
+                                && Math.abs(dx) < dp(10) && Math.abs(dy) < dp(10);
+                        if (tap && onPictureTap != null && onPicture(picture, event)) {
+                            onPictureTap.run();
+                        } else if (tap && onTap != null) {
                             view.performClick();
                         }
                     }
@@ -3892,6 +3923,85 @@ public final class MainActivity extends Activity {
                 return false;
             }
         });
+    }
+
+    /** Opens the picture viewer on {@code tapped}, with every Notification History picture a swipe away. */
+    private void openNotificationHistoryViewer(NotificationHistoryStore.Entry tapped) {
+        List<ImageViewerActivity.Item> items = new ArrayList<>();
+        int start = -1;
+        for (NotificationHistoryStore.Entry entry : notificationHistoryEntries) {
+            if (entry.imageFileName.isEmpty()) {
+                continue;
+            }
+            File file = NotificationHistoryStore.imageFile(this, entry);
+            if (file == null) {
+                continue;
+            }
+            if (entry.id.equals(tapped.id)) {
+                start = items.size();
+            }
+            items.add(historyViewerItem(file, historyDisplayTitle(entry), entry.source, entry.timestampMillis,
+                    hasText(entry.title) ? entry.title : entry.message));
+        }
+        if (start < 0) {
+            File file = NotificationHistoryStore.imageFile(this, tapped);
+            if (file == null) {
+                Toast.makeText(this, "Image is no longer available", Toast.LENGTH_LONG).show();
+                return;
+            }
+            items.clear();
+            items.add(historyViewerItem(file, historyDisplayTitle(tapped), tapped.source, tapped.timestampMillis,
+                    hasText(tapped.title) ? tapped.title : tapped.message));
+            start = 0;
+        }
+        ImageViewerActivity.open(this, items, start);
+    }
+
+    /** Opens the picture viewer on {@code tapped}, with every Backup History picture a swipe away. */
+    private void openBackupHistoryViewer(NotificationBackupHistoryStore.Entry tapped) {
+        List<ImageViewerActivity.Item> items = new ArrayList<>();
+        int start = -1;
+        for (NotificationBackupHistoryStore.Entry entry : backupHistoryEntries) {
+            if (entry.imageFileName.isEmpty()) {
+                continue;
+            }
+            File file = NotificationBackupHistoryStore.imageFile(this, entry);
+            if (file == null) {
+                continue;
+            }
+            if (entry.id.equals(tapped.id)) {
+                start = items.size();
+            }
+            String title = backupHistoryTitle(entry, false);
+            items.add(historyViewerItem(file, title, entry.source, entry.timestampMillis, title));
+        }
+        if (start < 0) {
+            File file = NotificationBackupHistoryStore.imageFile(this, tapped);
+            if (file == null) {
+                Toast.makeText(this, "Image is no longer available", Toast.LENGTH_LONG).show();
+                return;
+            }
+            String title = backupHistoryTitle(tapped, false);
+            items.clear();
+            items.add(historyViewerItem(file, title, tapped.source, tapped.timestampMillis, title));
+            start = 0;
+        }
+        ImageViewerActivity.open(this, items, start);
+    }
+
+    private ImageViewerActivity.Item historyViewerItem(File file, String title, String source, long timestampMillis,
+                                                       String nameLabel) {
+        String subtitle = hasText(source) ? source + " · " + formatHistoryTime(timestampMillis)
+                : formatHistoryTime(timestampMillis);
+        return new ImageViewerActivity.Item(file, title, subtitle,
+                historyImageFileName(nameLabel, timestampMillis), source);
+    }
+
+    /** True when a touch on a card falls on its picture (a direct child of the card). */
+    private static boolean onPicture(View picture, MotionEvent event) {
+        return picture != null && picture.getVisibility() == View.VISIBLE
+                && event.getX() >= picture.getLeft() && event.getX() < picture.getRight()
+                && event.getY() >= picture.getTop() && event.getY() < picture.getBottom();
     }
 
     private void applyFixedTextLineCount(TextView view, int lineCount) {

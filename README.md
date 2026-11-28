@@ -71,13 +71,19 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
   alerts use the configured Play duration; remote alarms use `length` (default
   15 seconds). Omitting `tone` uses the configured High Priority Alerts tone.
 - **Notification history** — unlimited local history with images, pagination,
-  and save/share, plus per-notification Delete/Clear actions.
+  and save/share, plus per-notification Delete/Clear actions. Tapping an image
+  opens a full-screen viewer: pinch, double-tap or mouse-wheel zoom with pan and
+  fling, swipe between the history's pictures, drag up or down to close, rotate,
+  and save to any folder through the system file picker or share.
 - **Notification backup** — optionally mirror every user-facing notification to
   your server over the Remote Link. Each notification is hashed, queued in a
   durable on-device outbox, and delivered with retry until the server
   acknowledges it; the server appends it (with its own receive time) to a
   JSON-lines store. Toggles for on/off and whether to include System Manager's
   own notifications; the app tells you if the server isn't storing them.
+  A History on the page keeps the phone's own copy of what was backed up, with
+  details the server record leaves out (message senders, line breaks, sub text,
+  the attached picture, which opens in the same viewer).
 - **Reboot automation** — uses an Accessibility service to open the power menu
   and trigger a reboot (gesture + optional PIN), locally or remotely.
 - **Scheduled volume / DND rules** — set media/ring/notification/alarm volumes
