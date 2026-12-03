@@ -1078,10 +1078,12 @@ public final class MainActivity extends Activity {
         }
         settleNavigation();
         hideKeyboard();
+        Panel closing = currentPage;
         if (currentPage != null) {
             pageLayer.removeView(currentPage.card);
         }
         currentPage = panel;
+        onPageClosed(closing);
         ViewGroup parent = (ViewGroup) panel.card.getParent();
         if (parent != null) {
             parent.removeView(panel.card);
@@ -1131,7 +1133,9 @@ public final class MainActivity extends Activity {
         }
         hideKeyboard();
         flushPendingLiveSaves();
+        Panel closing = currentPage;
         currentPage = null;
+        onPageClosed(closing);
         updateBackCallback();
         homeScroll.setVisibility(View.VISIBLE);
         if (!animate) {
@@ -1233,6 +1237,25 @@ public final class MainActivity extends Activity {
             homeScroll.setVisibility(View.VISIBLE);
             pageLayer.removeAllViews();
             pageLayer.setVisibility(View.GONE);
+        }
+    }
+
+    /**
+     * A section that was left starts its list from page 1 the next time it is opened. The
+     * list is redrawn now, while hidden, so the page never shows the old page first. Opening
+     * a picture or the file picker does not leave the section, so it keeps its page then.
+     */
+    private void onPageClosed(Panel panel) {
+        if (panel == null) {
+            return;
+        }
+        if (panel == pagesById.get("history") && notificationHistoryPage != 0) {
+            notificationHistoryPage = 0;
+            refreshNotificationHistory(true);
+        }
+        if (panel == pagesById.get("notification_backup") && notificationBackupHistoryPage != 0) {
+            notificationBackupHistoryPage = 0;
+            refreshNotificationBackupHistory(true);
         }
     }
 
