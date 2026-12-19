@@ -56,6 +56,9 @@ final class SystemBackupArchive {
             "system_manager_remote_link_availability",
             "system_manager_remote_link_state",
             "system_manager_remote_link_test_state",
+            "system_manager_sync_config",
+            "system_manager_sync_secret",
+            "system_manager_sync_state",
             "system_manager_vnc_secret",
             "system_manager_vnc_state",
             "system_manager_vpn_state");

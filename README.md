@@ -3,9 +3,9 @@
 A self-hosted Android device-management app and a small companion server daemon.
 It lets you keep an eye on and remotely control an Android phone over your own
 infrastructure — location logging, push notifications and loud alerts, scheduled
-volume/Do-Not-Disturb rules, battery alerts, remote reboot automation, and an
-embedded OpenVPN client that works without root — all driven from a server you
-run yourself.
+volume/Do-Not-Disturb rules, battery alerts, remote reboot automation, calendar
+and contacts from your own server, and an embedded OpenVPN client that works
+without root — all driven from a server you run yourself.
 
 This is a personal project built around one owner's setup. It's shared in case
 the pieces are useful to others; it is provided as-is, with no warranty (see
@@ -40,6 +40,8 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
   script) can push commands to the phone by writing simple `key=value` lines.
 - The **OpenVPN client** is entirely on the phone: an embedded `openvpn` binary
   driven through Android's `VpnService`.
+- **Calendar & Contacts** talks straight to your CalDAV/CardDAV server. sysmgrd
+  isn't involved.
 
 ---
 
@@ -52,10 +54,10 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
   when your server has a newer APK, and every feature is a tile showing its live
   state: lit in the feature's colour when running, red when it needs attention,
   grey when off. Tap a tile to open that feature's settings page. Every feature
-  with an on/off of its own (Remote Link, OpenVPN, VNC Server, Beacon, GPS
-  Logger, Notification Backup, High Priority Alerts, Battery Alerts, Reboot
-  Automation, automatic upgrades and the Log) also carries a switch right on
-  the tile. Turning one off always works; turning one on needs the feature to be
+  with an on/off of its own (Remote Link, OpenVPN, VNC Server, Beacon, Calendar
+  & Contacts, GPS Logger, Notification Backup, High Priority Alerts, Battery
+  Alerts, Reboot Automation, automatic upgrades and the Log) also carries a
+  switch right on the tile. Turning one off always works; turning one on needs the feature to be
   ready — a server address filled in, a profile imported, a permission granted
   — so until then the switch is faded, and a tap on it says what is missing
   instead. Light, dark or follow-the-phone themes can be switched from the
@@ -84,6 +86,24 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
   A History on the page keeps the phone's own copy of what was backed up, with
   details the server record leaves out (message senders, line breaks, sub text,
   the attached picture, which opens in the same viewer).
+- **Calendar & Contacts** — keeps calendars and address books from a CalDAV and
+  CardDAV server on the phone, where every calendar, phone and messaging app can
+  use them. Nextcloud signs in through the browser and gives the app a password
+  of its own; any other server takes an address, a username and a password. Only
+  encrypted connections are used. Several accounts, shared calendars and several
+  address books work side by side, each with its own switch.
+  - **This version only receives.** Calendars appear read-only, nothing is ever
+    written to the server, and a change made on the phone is put back with a note
+    in the History. Reminders you set on the phone are the exception: they stay.
+  - Repeating events with moved or cancelled occurrences, guests, time zones,
+    contact photos, groups and custom labels come across. A **self-check**
+    works out, for every item, what would be written back after an edit, and
+    lists anything that would get lost on the way.
+  - If the server suddenly lists far fewer events or contacts, they stay on the
+    phone and a notification asks what to do with them. Whatever is removed is
+    kept in the History for 30 days.
+  - Android schedules the syncs (every 15 minutes to once a day, optionally only
+    on Wi-Fi), so nothing runs in between.
 - **Reboot automation** — uses an Accessibility service to open the power menu
   and trigger a reboot (gesture + optional PIN), locally or remotely.
 - **Scheduled volume / DND rules** — set media/ring/notification/alarm volumes
@@ -112,7 +132,8 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
   service, so no notification is created at all.
 - **Full backup/restore over Remote Link** — one compressed `tar.gz` preserves
   all app preferences, credentials, notification history and images, the app
-  log, queued notification backups, and the complete OpenVPN profile.
+  log, queued notification backups, and the complete OpenVPN profile. Synced
+  calendars and contacts aren't included: they are downloaded again.
 - **Remote Link quality tests** — measure average round-trip latency over a
   10-second sample window with live results, then measure both directions with
   live byte progress during a sequential exact 1 MiB upload to sysmgrd and
@@ -152,7 +173,7 @@ sysmgrd/sysmgrd          Node.js server daemon entry point
 sysmgrd/apk-version.js   Dependency-free APK manifest/version reader
 native/build-openvpn.sh  Reproducible cross-compile of the embedded openvpn binary
 design/                  Source for the launcher icon and the in-app icon set
-tests/                   Beacon recovery tests and a UI screenshot tour
+tests/                   Beacon recovery and sync tests, and a UI screenshot tour
 ISSUES.md                Internal audit notes / known issues
 ```
 
@@ -179,6 +200,10 @@ committed. Point the tools at your SDK/NDK and keystore to produce a signed APK.
 Run `python3 tests/test_beacon_recovery.py` with a JDK 9+ to check beacon
 recovery against simulated Android callbacks and time. This does not test
 Bluetooth reception or device-specific sleep behavior.
+
+Run `python3 tests/test_dav_sync.py` to check Calendar & Contacts without a
+phone or a server: reading and rewriting events and contacts, time zones, the
+HTTP and XML handling, and the sync itself with random changes and interruptions.
 
 #### Interface assets
 
@@ -305,7 +330,8 @@ printf 'action=vnc\ncmd=enable\n' | socat -t 90 - UNIX-CONNECT:/tmp/sysmgrd.sock
 Sideload the signed APK, then open the app and configure each section (Remote
 Link endpoint + credentials, GPS logger, alerts, VPN profile, etc.). Several
 features require you to grant Android permissions (location, notification
-access, accessibility, VPN consent, battery-optimization exemption).
+access, calendar, contacts, accessibility, VPN consent, battery-optimization
+exemption).
 
 ---
 
@@ -316,8 +342,9 @@ access, accessibility, VPN consent, battery-optimization exemption).
 - **Server credentials are runtime-only.** sysmgrd's Basic-auth users, the
   MySQL password, and its TLS certificate are provided/generated at run time;
   none are committed. Full app backups intentionally contain the app's private
-  credentials and VPN key material, so protect the configured backup file like
-  any other secret and keep it outside the repository.
+  credentials (the calendar server's included) and VPN key material, so protect
+  the configured backup file like any other secret and keep it outside the
+  repository.
 - **TLS is self-signed.** The app has a developer option to accept any TLS
   certificate for the Remote Link — appropriate only for a trusted LAN, not the
   public internet.

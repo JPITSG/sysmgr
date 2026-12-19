@@ -1,6 +1,7 @@
 package com.jpitsg.sysman;
 
 import android.Manifest;
+import android.accounts.Account;
 import android.app.Activity;
 import android.app.AlarmManager;
 import android.app.NotificationManager;
@@ -10,6 +11,7 @@ import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
@@ -51,6 +53,7 @@ import android.text.TextWatcher;
 import android.text.method.ScrollingMovementMethod;
 import android.text.style.ForegroundColorSpan;
 import android.util.LruCache;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -121,6 +124,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_BACKGROUND_LOCATION = 11;
     private static final int REQUEST_NOTIFICATIONS = 12;
     private static final int REQUEST_BLUETOOTH_ADVERTISE = 13;
+    private static final int REQUEST_SYNC_ACCESS = 14;
     private static final int REQUEST_SAVE_NOTIFICATION_IMAGE = 22;
     private static final int REQUEST_IMPORT_VPN_PROFILE = 23;
     private static final int REQUEST_IMPORT_VPN_CERT = 24;
@@ -130,6 +134,8 @@ public final class MainActivity extends Activity {
 
     /** Set on the intent when a notification is asking for screen-capture consent. */
     static final String EXTRA_REQUEST_PROJECTION = "request_projection";
+    /** Opens the Calendar & Contacts page, and with {@link DavNotifications#OPEN_QUESTIONS} its first question. */
+    static final String EXTRA_OPEN_SYNC = "open_sync";
 
     /** Saved so a recreate (a theme change, say) lands back on the page the user was on. */
     private static final String STATE_PAGE = "page";
@@ -357,6 +363,67 @@ public final class MainActivity extends Activity {
     private int beaconTxPowerDbm = Config.BEACON_TX_POWER_HIGH;
     private BroadcastReceiver beaconStateReceiver;
     private TextView beaconAdvertisingDurationValue;
+
+    private TextView syncPill;
+    private ToggleSwitch syncEnabledSwitch;
+    private LinearLayout syncStatusCard;
+    private View syncStatusDot;
+    private TextView syncStatusText;
+    private Button syncStatusButton;
+    private LinearLayout syncQuestionList;
+    private LinearLayout syncAccountList;
+    private TextView syncDavx5Note;
+    private LinearLayout syncSignInSection;
+    private TextView syncSignInHeading;
+    private LinearLayout syncSignInForm;
+    private EditText syncServerField;
+    private LinearLayout syncCredentials;
+    private EditText syncUsernameField;
+    private EditText syncPasswordField;
+    private TextView syncSignInError;
+    private Button syncSignInButton;
+    private Button syncOtherServerButton;
+    private Button syncSignInCloseButton;
+    private TextView syncSignInNote;
+    private LinearLayout syncSignInProgress;
+    private TextView syncSignInMessage;
+    private Button syncSignInNextButton;
+    private LinearLayout syncOptionsSection;
+    private final Button[] syncIntervalButtons = new Button[DavAccounts.INTERVALS_MINUTES.length];
+    private ToggleSwitch syncWifiOnlySwitch;
+    private LinearLayout syncStatsSection;
+    private TextView syncLastValue;
+    private TextView syncEventsValue;
+    private TextView syncContactsValue;
+    private TextView syncUnusableValue;
+    private TextView syncCheckValue;
+    private LinearLayout syncHistorySection;
+    private LinearLayout syncHistoryList;
+    private LinearLayout syncHistoryPageRow;
+    private Button syncHistoryPrevButton;
+    private Button syncHistoryNextButton;
+    private TextView syncHistoryPageLabel;
+    private int syncHistoryPage;
+    private BroadcastReceiver syncReceiver;
+    /** The numbers and the History last read; everything else on the page is read when it is drawn. */
+    private DavManager.Overview syncOverview = new DavManager.Overview();
+    private boolean syncLoadInFlight;
+    private boolean syncLoadPending;
+    /** When all accounts were last in step: 0 when never, -1 when there is no account. */
+    private long syncLastMillis = -1L;
+    /** The sign-in form is open although there are accounts already. */
+    private boolean syncSignInOpen;
+    /** A sign-in is going on, perhaps in the browser. */
+    private boolean syncSignInRunning;
+    private boolean syncOtherServer;
+    /** The account that signs in again, or "" for a new one. */
+    private String syncSignInAccount = "";
+    /** Android won't ask for calendar and contacts access again. */
+    private boolean syncAccessRefused;
+    private String renderedSyncAccountsKey;
+    private String renderedSyncHistoryKey;
+    /** History cards the user opened; they stay open when the list redraws. */
+    private final Set<String> expandedSyncHistoryIds = new HashSet<>();
 
     private Switch useExactAlarmsSwitch;
     private Switch allowIdleAlarmsSwitch;
@@ -665,7 +732,8 @@ public final class MainActivity extends Activity {
         super.onStart();
         // After a long absence the app starts from the overview, as it always has. A short
         // trip out and back (a permission screen) is not an absence, so the page stays.
-        if (stoppedAtMillis != 0L
+        // Signing in to a server may take longer in the browser, and belongs to the page it began on.
+        if (stoppedAtMillis != 0L && !syncSignInRunning
                 && SystemClock.elapsedRealtime() - stoppedAtMillis > RESET_TO_OVERVIEW_AFTER_MS) {
             showHome(false);
             homeScroll.scrollTo(0, 0);
@@ -688,6 +756,7 @@ public final class MainActivity extends Activity {
         registerOpenVpnStateReceiver();
         registerBeaconStateReceiver();
         registerVncStateReceiver();
+        registerSyncReceiver();
         registerLogChangedReceiver();
         registerNetworkStateReceiver();
         registerSystemStateReceiver();
@@ -702,7 +771,11 @@ public final class MainActivity extends Activity {
         // or stopped until an unrelated setting is edited.
         VncManager.sync(this, "activity-resume");
         consumeProjectionRequest(getIntent());
+        DavSignIn.resume(this);
+        DavManager.checkOnResume(this);
+        consumeSyncRequest(getIntent());
         refreshStatusAndLog();
+        loadSyncOverview();
         refreshNotificationHistory();
         refreshNotificationBackupHistory();
         liveStatusHandler.removeCallbacks(liveStatusTicker);
@@ -741,6 +814,7 @@ public final class MainActivity extends Activity {
         unregisterOpenVpnStateReceiver();
         unregisterBeaconStateReceiver();
         unregisterVncStateReceiver();
+        unregisterSyncReceiver();
         unregisterLogChangedReceiver();
         unregisterNetworkStateReceiver();
         unregisterSystemStateReceiver();
@@ -930,6 +1004,7 @@ public final class MainActivity extends Activity {
         buildOpenVpnPanel();
         buildVncPanel();
         buildBeaconPanel();
+        buildSyncPanel();
         buildGpsLoggerPanel();
         buildNotificationHistoryPanel();
         buildNotificationBackupPanel();
@@ -951,6 +1026,7 @@ public final class MainActivity extends Activity {
         VolumeControlManager.sync(this, "activity-open");
         OpenVpnManager.sync(this, "activity-open");
         BeaconManager.sync(this, "activity-open");
+        DavManager.sync(this, "activity-open");
     }
 
     // ============================================================
@@ -1257,9 +1333,17 @@ public final class MainActivity extends Activity {
             notificationBackupHistoryPage = 0;
             refreshNotificationBackupHistory(true);
         }
+        if (panel == pagesById.get("sync") && syncHistoryPage != 0) {
+            syncHistoryPage = 0;
+            renderSyncHistory(true);
+        }
     }
 
     private void onPageOpened(Panel panel) {
+        if (panel == pagesById.get("sync")) {
+            refreshSyncPanel();
+            loadSyncOverview();
+        }
         if (panel == openVpnPanel) {
             resolveVpnEngineVersion();
         }
@@ -1997,6 +2081,922 @@ public final class MainActivity extends Activity {
         styleChoiceButton(beaconTxHighButton, beaconTxPowerDbm == Config.BEACON_TX_POWER_HIGH);
     }
 
+    // ------------------------------------------------------------
+    //  Calendar & Contacts
+    // ------------------------------------------------------------
+
+    private void buildSyncPanel() {
+        Panel frame = addPage("sync", "Connectivity", "Calendar & Contacts",
+                "Keep this phone's calendar and contacts in step with your server.",
+                R.drawable.ic_calendar, Ui.ACCENT_AMBER, true);
+        syncPill = frame.pill;
+
+        syncEnabledSwitch = addMasterToggle(frame, R.drawable.ic_calendar,
+                "Sync calendar & contacts", "From your server to this phone, in the background");
+
+        syncStatusCard = newColumn();
+        syncStatusCard.setBackground(roundedFill(COLOR_SURFACE, SECTION_CORNER, 1, COLOR_BORDER));
+        syncStatusCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout statusRow = newRow();
+        syncStatusCard.addView(statusRow, matchWrapParams());
+        syncStatusDot = new View(this);
+        statusRow.addView(syncStatusDot, inRow(statusRow, dp(STATUS_DOT_SIZE), dp(STATUS_DOT_SIZE), 0f));
+        syncStatusText = historyText("", 13.5f, COLOR_TEXT, false);
+        statusRow.addView(syncStatusText, inRow(statusRow, 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        syncStatusButton = tonalButton("", action("sync_status_fix"));
+        addStackedButton(syncStatusCard, syncStatusButton);
+        LinearLayout.LayoutParams statusLp = matchWrapParams();
+        statusLp.topMargin = dp(14);
+        frame.content.addView(syncStatusCard, statusLp);
+
+        syncQuestionList = addPlainColumn(frame.content);
+        syncAccountList = addPlainColumn(frame.content);
+        buildSyncSignIn(frame.content);
+
+        syncDavx5Note = historyText("DAVx⁵ is installed on this phone. Leave it as it is for now: this version only "
+                + "receives, so your own changes still reach the server through DAVx⁵. You'll see events and "
+                + "contacts twice until then. Hide one set in your calendar app, and don't delete the doubles.",
+                12, COLOR_TEXT_FAINT, false);
+        syncDavx5Note.setLineSpacing(0, 1.25f);
+        syncDavx5Note.setPadding(dp(4), dp(14), dp(4), 0);
+        frame.content.addView(syncDavx5Note, matchWrapParams());
+
+        syncOptionsSection = addPlainColumn(frame.content);
+        LinearLayout options = section(syncOptionsSection, "Options");
+        addFieldLabel(options, "Check for changes every");
+        LinearLayout intervals = newRow();
+        options.addView(intervals, belowLabel(options));
+        String[] labels = {"15 min", "1 hour", "4 hours", "1 day"};
+        for (int i = 0; i < syncIntervalButtons.length; i++) {
+            final int minutes = DavAccounts.INTERVALS_MINUTES[i];
+            syncIntervalButtons[i] = tonalButton(labels[i], new View.OnClickListener() {
+                @Override
+                public void onClick(View view) {
+                    DavAccounts.setIntervalMinutes(MainActivity.this, minutes);
+                    DavManager.sync(MainActivity.this, "interval changed");
+                    showSettingSavedToast();
+                    refreshSyncPanel();
+                }
+            });
+            syncIntervalButtons[i].setPadding(dp(4), 0, dp(4), 0);
+            addRowButton(intervals, shrinking(syncIntervalButtons[i]));
+        }
+        syncWifiOnlySwitch = addGroupedToggle(addToggleGroup(options), "Only on Wi-Fi");
+        addStackedButton(options, tonalButton("Add Another Account", R.drawable.ic_plus, action("sync_add_account")));
+
+        syncStatsSection = addPlainColumn(frame.content);
+        LinearLayout stats = section(syncStatsSection, "Statistics");
+        syncLastValue = addInfoRow(stats, "Last sync", "Never", COLOR_TEXT_DIM);
+        syncEventsValue = addInfoRow(stats, "Events on this phone", "0", COLOR_TEXT_DIM);
+        syncContactsValue = addInfoRow(stats, "Contacts on this phone", "0", COLOR_TEXT_DIM);
+        syncUnusableValue = addInfoRow(stats, "Skipped, can't be read", "0", COLOR_TEXT_DIM);
+        syncCheckValue = addInfoRow(stats, "Self-check", "Not yet", COLOR_TEXT_DIM);
+
+        buildSyncHistory(frame.content);
+
+        syncEnabledSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton button, boolean checked) {
+                if (loadingConfig) {
+                    return;
+                }
+                if (checked && !readyToEnable("sync", true)) {
+                    setQuietly(syncEnabledSwitch, false);
+                    return;
+                }
+                DavManager.setEnabled(MainActivity.this, checked);
+                LogStore.append(MainActivity.this, "sync", checked ? "Switched on" : "Switched off");
+                refreshStatusAndLog();
+            }
+        });
+        syncWifiOnlySwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton button, boolean checked) {
+                if (loadingConfig) {
+                    return;
+                }
+                DavAccounts.setWifiOnly(MainActivity.this, checked);
+                if (!checked) {
+                    // It may have been waiting for exactly this.
+                    DavManager.syncNow(MainActivity.this, null);
+                }
+                showSettingSavedToast();
+            }
+        });
+    }
+
+    /** A column without a look of its own, for sections that come and go together. */
+    private LinearLayout addPlainColumn(LinearLayout parent) {
+        LinearLayout column = newColumn();
+        column.setClipChildren(false);
+        parent.addView(column, matchWrapParams());
+        return column;
+    }
+
+    /** Sets a switch to what is saved, without saving it again. */
+    private void setQuietly(Switch sw, boolean checked) {
+        if (sw.isChecked() == checked) {
+            return;
+        }
+        boolean before = loadingConfig;
+        loadingConfig = true;
+        try {
+            sw.setChecked(checked);
+        } finally {
+            loadingConfig = before;
+        }
+    }
+
+    /** "Add account", which also serves for signing in again, and what it shows while that goes on. */
+    private void buildSyncSignIn(LinearLayout content) {
+        syncSignInSection = addPlainColumn(content);
+        LinearLayout card = section(syncSignInSection, "Add account");
+        syncSignInHeading = (TextView) syncSignInSection.getChildAt(0);
+
+        syncSignInForm = addPlainColumn(card);
+        syncServerField = addField(syncSignInForm, "Server address",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        syncServerField.setHint("cloud.example.com");
+        syncCredentials = newColumn();
+        syncSignInForm.addView(syncCredentials, topMarginParams(16));
+        syncUsernameField = addField(syncCredentials, "Username",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        syncPasswordField = addField(syncCredentials, "Password",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        syncSignInError = historyText("", 13, COLOR_BAD, false);
+        syncSignInForm.addView(syncSignInError, topMarginParams(12));
+        syncSignInButton = primaryButton("Sign In with Nextcloud", action("sync_sign_in"));
+        addStackedButton(syncSignInForm, syncSignInButton);
+        syncOtherServerButton = neutralButton("Other Server", action("sync_other_server"));
+        addStackedButton(syncSignInForm, syncOtherServerButton);
+        syncSignInCloseButton = neutralButton("Cancel", action("sync_sign_in_cancel"));
+        addStackedButton(syncSignInForm, syncSignInCloseButton);
+        syncSignInNote = addNote(syncSignInForm, "");
+
+        syncSignInProgress = addPlainColumn(card);
+        syncSignInMessage = historyText("", 14, COLOR_TEXT, false);
+        syncSignInMessage.setLineSpacing(0, 1.2f);
+        syncSignInProgress.addView(syncSignInMessage, matchWrapParams());
+        LinearLayout buttons = newRow();
+        syncSignInProgress.addView(buttons, topMarginParams(GAP));
+        syncSignInNextButton = tonalButton("Open Browser", action("sync_sign_in_next"));
+        addRowButton(buttons, syncSignInNextButton);
+        addRowButton(buttons, neutralButton("Cancel", action("sync_sign_in_cancel")));
+    }
+
+    /** History, laid out like the one on the Notification Backup page. */
+    private void buildSyncHistory(LinearLayout content) {
+        syncHistorySection = addPlainColumn(content);
+        syncHistorySection.setVisibility(View.GONE);
+        addSectionHeading(syncHistorySection, "History");
+
+        LinearLayout buttons = newRow();
+        syncHistorySection.addView(buttons, matchWrapParams());
+        addRowButton(buttons, tonalButton("Refresh", R.drawable.ic_refresh, action("sync_history_refresh")));
+        addRowButton(buttons, neutralButton("Clear", R.drawable.ic_trash, action("sync_history_clear")));
+
+        syncHistoryList = newColumn();
+        syncHistoryList.setClipChildren(false);
+        syncHistorySection.addView(syncHistoryList, topMarginParams(16));
+
+        syncHistoryPageRow = newRow();
+        syncHistorySection.addView(syncHistoryPageRow, topMarginParams(16));
+        syncHistoryPrevButton = neutralButton("Prev", R.drawable.ic_arrow_back, action("sync_history_prev"));
+        syncHistoryPageRow.addView(syncHistoryPrevButton,
+                inRow(syncHistoryPageRow, 0, dp(BUTTON_MIN_HEIGHT), 1f));
+        syncHistoryPageLabel = historyText("", 12, COLOR_TEXT_DIM, false);
+        syncHistoryPageLabel.setGravity(Gravity.CENTER);
+        syncHistoryPageRow.addView(syncHistoryPageLabel,
+                inRow(syncHistoryPageRow, 0, dp(BUTTON_MIN_HEIGHT), 1.6f));
+        syncHistoryNextButton = neutralButton("Next", R.drawable.ic_chevron_right, action("sync_history_next"));
+        syncHistoryPageRow.addView(syncHistoryNextButton,
+                inRow(syncHistoryPageRow, 0, dp(BUTTON_MIN_HEIGHT), 1f));
+    }
+
+    private boolean syncPageOpen() {
+        return currentPage != null && currentPage == pagesById.get("sync");
+    }
+
+    /** Everything that can be told without reading the calendar and contacts: the tile, and the page around the lists. */
+    private void refreshSyncPanel() {
+        if (syncPill == null) {
+            return;
+        }
+        List<DavAccounts.Account> accounts = DavAccounts.read(this);
+        boolean on = DavAccounts.enabled(this);
+        String state = DavManager.state(this);
+        setQuietly(syncEnabledSwitch, on);
+        boolean good = DavManager.STATE_ACTIVE.equals(state) || DavManager.STATE_SYNCING.equals(state);
+        boolean asks = DavManager.STATE_SIGN_IN.equals(state) || DavManager.STATE_NEEDS_YOU.equals(state);
+        setPillState(syncPill, state,
+                good ? COLOR_PRIMARY_CONTAINER : asks ? COLOR_DANGER_CONTAINER : COLOR_NEUTRAL_CONTAINER,
+                good ? COLOR_PRIMARY_ON_CONTAINER : asks ? COLOR_DANGER_ON_CONTAINER : COLOR_NEUTRAL_ON_CONTAINER);
+        FeatureTile tile = dashboard.tile("sync");
+        tile.setToggleReady(Readiness.check(this, "sync") == null);
+
+        syncLastMillis = accounts.isEmpty() ? -1L : Long.MAX_VALUE;
+        for (DavAccounts.Account account : accounts) {
+            syncLastMillis = Math.min(syncLastMillis, DavManager.lastSync(this, account));
+        }
+        refreshSyncAge();
+        refreshSyncSignIn(accounts);
+        if (!syncPageOpen()) {
+            return;
+        }
+        refreshSyncStatusCard(accounts, on, state);
+        renderSyncQuestions();
+        renderSyncAccounts(accounts, on);
+        int visible = accounts.isEmpty() ? View.GONE : View.VISIBLE;
+        syncOptionsSection.setVisibility(visible);
+        syncStatsSection.setVisibility(visible);
+        syncDavx5Note.setVisibility(DavManager.davx5Installed(this) ? View.VISIBLE : View.GONE);
+        for (int i = 0; i < syncIntervalButtons.length; i++) {
+            styleChoiceButton(syncIntervalButtons[i],
+                    DavAccounts.intervalMinutes(this) == DavAccounts.INTERVALS_MINUTES[i]);
+        }
+        setQuietly(syncWifiOnlySwitch, DavAccounts.wifiOnly(this));
+    }
+
+    /** The one line on the overview, which grows older by itself. */
+    private void refreshSyncAge() {
+        boolean on = syncEnabledSwitch.isChecked();
+        setTileDetail("sync", syncLastMillis < 0L ? "Not set up" : !on ? "Not enabled"
+                : syncLastMillis == 0L ? "Not synced yet" : "Synced " + ago(syncLastMillis));
+    }
+
+    private static String ago(long millis) {
+        long minutes = Math.max(0L, System.currentTimeMillis() - millis) / 60_000L;
+        return minutes < 1L ? "just now" : minutes < 60L ? minutes + " min ago"
+                : minutes < 24L * 60L ? minutes / 60L + " h ago"
+                : minutes < 48L * 60L ? "1 day ago" : minutes / (24L * 60L) + " days ago";
+    }
+
+    private void refreshSyncStatusCard(List<DavAccounts.Account> accounts, boolean on, String state) {
+        syncStatusCard.setVisibility(on && !accounts.isEmpty() ? View.VISIBLE : View.GONE);
+        String blocked = DavManager.blocked(this);
+        String progress = DavStateStore.progress();
+        String text;
+        String fix = "";
+        int color = COLOR_OK;
+        if (DavManager.missingAccess(this).length > 0) {
+            text = "Can't start yet: " + blocked + ".";
+            fix = "Allow Access";
+            color = COLOR_BAD;
+        } else if (blocked != null) {
+            text = Character.toUpperCase(blocked.charAt(0)) + blocked.substring(1) + ".";
+            color = COLOR_TEXT_FAINT;
+        } else if (!progress.isEmpty()) {
+            text = progress;
+        } else if (DavManager.STATE_SIGN_IN.equals(state)) {
+            text = "The server no longer accepts this phone's password. Nothing is lost; please sign in again.";
+            color = COLOR_BAD;
+        } else if (syncError(accounts) != null) {
+            text = syncError(accounts);
+            color = text.endsWith(DavSyncRun.WAITING_FOR_WIFI) ? COLOR_TEXT_FAINT : COLOR_BAD;
+        } else if (!ContentResolver.getMasterSyncAutomatically()) {
+            text = "Auto-sync is switched off in Android's settings, so only Sync Now works.";
+            fix = "Switch On Auto-Sync";
+            color = COLOR_BAD;
+        } else if (syncLastMillis == 0L) {
+            text = "Waiting for the first sync.";
+            color = COLOR_TEXT_FAINT;
+        } else {
+            text = DavQuestions.open(this).isEmpty() ? "Everything is up to date." : "Everything else is up to date.";
+        }
+        syncStatusText.setText(text);
+        setDotColor(syncStatusDot, color);
+        syncStatusButton.setText(fix);
+        syncStatusButton.setVisibility(fix.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    /** What went wrong last time, with the server's name when there are several. Null when all went well. */
+    private String syncError(List<DavAccounts.Account> accounts) {
+        for (DavAccounts.Account account : accounts) {
+            String error = DavManager.error(this, account);
+            if (!error.isEmpty()) {
+                return accounts.size() > 1 ? account.host + ": " + error : error;
+            }
+        }
+        return null;
+    }
+
+    private void fixSyncStatus() {
+        if (DavManager.missingAccess(this).length > 0) {
+            requestSyncAccess();
+            return;
+        }
+        OpenVpnConfirmDialog.show(this, "Switch on auto-sync?",
+                "This is Android's own setting. Other apps and accounts on this phone will sync by themselves again too.",
+                "Switch On", false, new OpenVpnConfirmDialog.Listener() {
+                    @Override
+                    public void onConfirm() {
+                        ContentResolver.setMasterSyncAutomatically(true);
+                        DavManager.syncNow(MainActivity.this, null);
+                        refreshSyncPanel();
+                    }
+                });
+    }
+
+    private void requestSyncAccess() {
+        String[] missing = DavManager.missingAccess(this);
+        if (syncAccessRefused) {
+            // Android no longer shows its question, so the only way left is its settings.
+            syncAccessRefused = false;
+            Toast.makeText(this, "Allow Calendar and Contacts under Permissions", Toast.LENGTH_LONG).show();
+            openAppSettings();
+        } else if (missing.length > 0) {
+            requestPermissions(missing, REQUEST_SYNC_ACCESS);
+        }
+    }
+
+    private void syncAccessAnswered() {
+        String[] missing = DavManager.missingAccess(this);
+        syncAccessRefused = missing.length > 0 && !shouldShowRequestPermissionRationale(missing[0]);
+        DavManager.syncNow(this, null);
+    }
+
+    // ---- Signing in ----
+
+    private void refreshSyncSignIn(List<DavAccounts.Account> accounts) {
+        int phase = DavSignIn.phase();
+        if (phase == DavSignIn.OPEN_BROWSER) {
+            openSyncBrowser();
+            phase = DavSignIn.phase();
+        }
+        boolean running = phase != DavSignIn.IDLE && phase != DavSignIn.FAILED;
+        if (syncSignInRunning && phase == DavSignIn.IDLE) {
+            closeSyncSignIn();
+            requestSyncAccess();
+        }
+        syncSignInRunning = running;
+        syncSignInOpen |= running || phase == DavSignIn.FAILED;
+
+        DavAccounts.Account again = null;
+        for (DavAccounts.Account account : accounts) {
+            again = account.id.equals(syncSignInAccount) ? account : again;
+        }
+        syncSignInSection.setVisibility(accounts.isEmpty() || syncSignInOpen ? View.VISIBLE : View.GONE);
+        syncSignInHeading.setText(again == null ? "ADD ACCOUNT" : "SIGN IN AGAIN");
+        syncSignInForm.setVisibility(running ? View.GONE : View.VISIBLE);
+        syncSignInProgress.setVisibility(running ? View.VISIBLE : View.GONE);
+
+        syncServerField.setEnabled(again == null);
+        syncCredentials.setVisibility(syncOtherServer ? View.VISIBLE : View.GONE);
+        syncSignInError.setText(DavSignIn.message());
+        syncSignInError.setVisibility(phase == DavSignIn.FAILED ? View.VISIBLE : View.GONE);
+        syncSignInButton.setText(syncOtherServer ? "Sign In" : "Sign In with Nextcloud");
+        syncOtherServerButton.setText(syncOtherServer ? "Use Nextcloud Sign-In" : "Other Server");
+        syncOtherServerButton.setVisibility(again == null ? View.VISIBLE : View.GONE);
+        syncSignInCloseButton.setVisibility(accounts.isEmpty() ? View.GONE : View.VISIBLE);
+        syncSignInNote.setText(syncOtherServer
+                ? "For any server with CalDAV and CardDAV. If it offers app passwords, use one of those."
+                : "Opens your browser. System Manager gets its own password, which you can revoke in Nextcloud "
+                + "under Settings → Security.");
+
+        syncSignInMessage.setText(phase == DavSignIn.WAITING
+                ? "Approve System Manager in your browser, then come back here."
+                : phase == DavSignIn.CONFIRM_HOST
+                ? "That address leads on to " + DavSignIn.host() + ". Sign in there?"
+                : "Talking to the server…");
+        syncSignInNextButton.setText(phase == DavSignIn.CONFIRM_HOST ? "Continue" : "Open Browser");
+        // After a restart of the app the page's address is no longer known.
+        syncSignInNextButton.setVisibility(phase == DavSignIn.CONFIRM_HOST
+                || phase == DavSignIn.WAITING && !DavSignIn.url().isEmpty() ? View.VISIBLE : View.GONE);
+    }
+
+    private void openSyncBrowser() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(DavSignIn.url())));
+            DavSignIn.browserOpened(this);
+        } catch (RuntimeException e) {
+            LogStore.append(this, "sync", "No browser could be opened: " + e.getClass().getSimpleName());
+            DavSignIn.cancel(this);
+            syncSignInRunning = false;
+            Toast.makeText(this, "This phone has no browser to sign in with", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void startSyncSignIn() {
+        hideKeyboard();
+        if (syncOtherServer) {
+            if (!requireText(syncServerField, "Server address") || !requireText(syncUsernameField, "Username")
+                    || !requireText(syncPasswordField, "Password")) {
+                return;
+            }
+            DavSignIn.other(this, text(syncServerField), text(syncUsernameField), text(syncPasswordField),
+                    syncSignInAccount);
+        } else if (requireText(syncServerField, "Server address")) {
+            DavSignIn.nextcloud(this, text(syncServerField), syncSignInAccount);
+        }
+        refreshSyncPanel();
+    }
+
+    /** Opens the form, empty for a new account or filled in for one that has to sign in again. */
+    private void openSyncSignIn(DavAccounts.Account again) {
+        DavSignIn.cancel(this);
+        closeSyncSignIn();
+        syncSignInOpen = true;
+        if (again != null) {
+            syncSignInAccount = again.id;
+            syncServerField.setText(again.server);
+            syncUsernameField.setText(again.username);
+            syncOtherServer = !again.appPassword;
+        }
+        refreshSyncPanel();
+        if (again != null && again.appPassword) {
+            startSyncSignIn();
+            return;
+        }
+        final ScrollView scroll = pagesById.get("sync").scroll;
+        scroll.post(new Runnable() {
+            @Override
+            public void run() {
+                scroll.smoothScrollTo(0, syncSignInSection.getTop());
+            }
+        });
+    }
+
+    private void closeSyncSignIn() {
+        syncSignInOpen = false;
+        syncSignInRunning = false;
+        syncOtherServer = false;
+        syncSignInAccount = "";
+        syncServerField.setText("");
+        syncUsernameField.setText("");
+        syncPasswordField.setText("");
+    }
+
+    // ---- Questions ----
+
+    private void renderSyncQuestions() {
+        syncQuestionList.removeAllViews();
+        for (final DavQuestions.Question question : DavQuestions.open(this)) {
+            LinearLayout card = section(syncQuestionList, null);
+            card.addView(historyText(question.what() + " are gone from the server", 15, COLOR_TEXT, true));
+            TextView text = historyText("They were in " + question.placeName + ". This phone has kept them, because "
+                    + "that many at once could also be a mistake.", 13, COLOR_TEXT_DIM, false);
+            text.setLineSpacing(0, 1.2f);
+            card.addView(text, topMarginParams(5));
+            addStackedButton(card, tonalButton("Choose What Happens", new View.OnClickListener() {
+                @Override
+                public void onClick(View view) {
+                    askSyncQuestion(question);
+                }
+            }));
+        }
+    }
+
+    /** Asks one question, and then the next, until none is left or the user wants to decide later. */
+    private void askSyncQuestion(final DavQuestions.Question question) {
+        OpenVpnConfirmDialog.show(this, "Remove " + question.what() + " from this phone?",
+                "The server no longer lists them in " + question.placeName + ". What is removed stays under History "
+                        + "for 30 days.", "Decide Later", "Remove", true, new OpenVpnConfirmDialog.Listener() {
+                    @Override
+                    public void onConfirm() {
+                        DavManager.answer(MainActivity.this, question);
+                        refreshSyncPanel();
+                        List<DavQuestions.Question> next = DavQuestions.open(MainActivity.this);
+                        if (!next.isEmpty()) {
+                            askSyncQuestion(next.get(0));
+                        }
+                    }
+                });
+    }
+
+    /** Opens the page, and the first question if there is one, for a notification that was tapped. */
+    private void consumeSyncRequest(Intent intent) {
+        String open = intent == null ? null : intent.getStringExtra(EXTRA_OPEN_SYNC);
+        if (open == null) {
+            return;
+        }
+        intent.removeExtra(EXTRA_OPEN_SYNC);
+        setIntent(intent);
+        openPage("sync", false);
+        List<DavQuestions.Question> questions = DavQuestions.open(this);
+        if (DavNotifications.OPEN_QUESTIONS.equals(open) && !questions.isEmpty()) {
+            askSyncQuestion(questions.get(0));
+        }
+    }
+
+    // ---- Accounts ----
+
+    private void renderSyncAccounts(List<DavAccounts.Account> accounts, boolean on) {
+        StringBuilder key = new StringBuilder().append(on);
+        for (DavAccounts.Account account : accounts) {
+            key.append('|').append(account.id).append(account.username)
+                    .append(DavStateStore.signInNeeded(this, account.id))
+                    .append(accounts.size() > 1 ? DavManager.error(this, account) : "");
+            for (DavAccounts.Place place : account.places) {
+                key.append('|').append(place.uri).append(place.name).append(place.color).append(place.enabled)
+                        .append(syncPlaceHint(place));
+            }
+        }
+        for (Account leftover : syncOverview.leftovers) {
+            key.append('|').append(leftover.type).append(leftover.name);
+        }
+        if (key.toString().equals(renderedSyncAccountsKey)) {
+            return;
+        }
+        renderedSyncAccountsKey = key.toString();
+        syncAccountList.removeAllViews();
+        for (DavAccounts.Account account : accounts) {
+            addSyncAccount(account, accounts.size() > 1, on);
+        }
+        for (Account leftover : syncOverview.leftovers) {
+            addSyncLeftover(leftover);
+        }
+    }
+
+    private void addSyncAccount(final DavAccounts.Account account, boolean several, boolean on) {
+        LinearLayout card = section(syncAccountList, account.host);
+        if (several) {
+            String error = DavManager.error(this, account);
+            card.addView(historyText(account.username, 12, COLOR_TEXT_DIM, false));
+            if (!error.isEmpty()) {
+                card.addView(historyText(error, 12.5f, COLOR_BAD, false), topMarginParams(5));
+            }
+        }
+        LinearLayout group = addToggleGroup(card);
+        for (String kind : new String[]{DavClient.KIND_CALENDAR, DavClient.KIND_CONTACTS}) {
+            for (DavAccounts.Place place : account.places) {
+                if (place.kind.equals(kind)) {
+                    addSyncPlace(group, account, place);
+                }
+            }
+        }
+        if (account.places.isEmpty()) {
+            group.addView(historyText("This account has no calendars or address books.", 13, COLOR_TEXT_DIM, false));
+        }
+        LinearLayout buttons = newRow();
+        card.addView(buttons, stack(card));
+        if (DavStateStore.signInNeeded(this, account.id)) {
+            addRowButton(buttons, primaryButton("Sign In Again", new View.OnClickListener() {
+                @Override
+                public void onClick(View view) {
+                    openSyncSignIn(account);
+                }
+            }));
+        } else {
+            Button sync = tonalButton("Sync Now", R.drawable.ic_refresh, new View.OnClickListener() {
+                @Override
+                public void onClick(View view) {
+                    DavManager.syncNow(MainActivity.this, account.id);
+                }
+            });
+            if (!on) {
+                applyButtonState(sync, false, COLOR_PRIMARY_CONTAINER, COLOR_PRIMARY_ON_CONTAINER);
+            }
+            addRowButton(buttons, shrinking(sync));
+        }
+        addRowButton(buttons, neutralButton("Remove", R.drawable.ic_trash, new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                confirmSyncRemoval(account);
+            }
+        }));
+    }
+
+    /** One calendar or address book: its colour, what is on the phone, and its switch. */
+    private void addSyncPlace(LinearLayout group, final DavAccounts.Account account, final DavAccounts.Place place) {
+        ToggleSwitch sw = addGroupedToggle(group, place.name, syncPlaceHint(place));
+        LinearLayout row = (LinearLayout) group.getChildAt(group.getChildCount() - 1);
+        FrameLayout mark = new FrameLayout(this);
+        if (place.isCalendar()) {
+            View dot = new View(this);
+            setDotColor(dot, place.color);
+            mark.addView(dot, new FrameLayout.LayoutParams(dp(12), dp(12), Gravity.CENTER));
+        } else {
+            mark.addView(Ui.icon(this, R.drawable.ic_user, 18, COLOR_TEXT_DIM),
+                    new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        }
+        LinearLayout.LayoutParams markLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        markLp.setMarginEnd(dp(12));
+        row.addView(mark, 0, markLp);
+        sw.setChecked(place.enabled);
+        sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton button, boolean checked) {
+                DavManager.setPlaceEnabled(MainActivity.this, account.id, place.uri, checked);
+                if (checked && DavManager.missingAccess(MainActivity.this).length > 0) {
+                    requestSyncAccess();
+                }
+                refreshSyncPanel();
+            }
+        });
+    }
+
+    private String syncPlaceHint(DavAccounts.Place place) {
+        if (place.gone) {
+            return "No longer on the server. Switch off to remove it from this phone";
+        }
+        List<String> parts = new ArrayList<>();
+        if (place.shared) {
+            parts.add(place.ownerName.isEmpty() ? "Shared with you" : "Shared by " + place.ownerName);
+        }
+        Integer count = syncOverview.counts.get(place.uri);
+        if (place.enabled && count != null) {
+            parts.add(String.format(Locale.US, "%,d ", count) + (place.isCalendar()
+                    ? count == 1 ? "event" : "events" : count == 1 ? "contact" : "contacts"));
+        } else if (!place.enabled && parts.isEmpty()) {
+            parts.add("Off");
+        } else if (place.enabled) {
+            parts.add("Not synced yet");
+        }
+        return TextUtils.join(" · ", parts);
+    }
+
+    private void confirmSyncRemoval(final DavAccounts.Account account) {
+        OpenVpnConfirmDialog.show(this, "Remove this account?",
+                "Its calendars and contacts disappear from this phone" + (account.appPassword
+                        ? ", and the password this phone uses is revoked" : "")
+                        + ". Nothing is deleted on " + account.host + ".",
+                "Remove", true, new OpenVpnConfirmDialog.Listener() {
+                    @Override
+                    public void onConfirm() {
+                        if (account.id.equals(syncSignInAccount)) {
+                            DavSignIn.cancel(MainActivity.this);
+                            closeSyncSignIn();
+                        }
+                        DavManager.removeAccount(MainActivity.this, account.id, new DavManager.Done<Boolean>() {
+                            @Override
+                            public void onDone(Boolean revoked) {
+                                if (!revoked && !isFinishing() && !isDestroyed()) {
+                                    OpenVpnConfirmDialog.info(MainActivity.this, "Password still valid",
+                                            "The account is removed from this phone, but the password this phone "
+                                                    + "used couldn't be revoked. You can do that on " + account.host
+                                                    + " under Settings → Security.");
+                                }
+                            }
+                        });
+                    }
+                });
+    }
+
+    private void addSyncLeftover(final Account leftover) {
+        LinearLayout card = section(syncAccountList, "Left over");
+        card.addView(historyText(leftover.name, 14.5f, COLOR_TEXT, true));
+        TextView text = historyText("Android still keeps data of this account, but it is no longer set up here.",
+                12.5f, COLOR_TEXT_DIM, false);
+        text.setLineSpacing(0, 1.2f);
+        card.addView(text, topMarginParams(5));
+        addStackedButton(card, neutralButton("Remove from Phone", R.drawable.ic_trash, new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                DavManager.removeLeftover(MainActivity.this, leftover);
+            }
+        }));
+    }
+
+    // ---- Numbers and history ----
+
+    /** Reads the numbers and History in the background. Only while the page is open, and not more than once a second. */
+    private void loadSyncOverview() {
+        if (!syncPageOpen()) {
+            return;
+        }
+        if (syncLoadInFlight) {
+            syncLoadPending = true;
+            return;
+        }
+        syncLoadInFlight = true;
+        DavManager.load(this, new DavManager.Done<DavManager.Overview>() {
+            @Override
+            public void onDone(DavManager.Overview overview) {
+                syncOverview = overview;
+                refreshSyncPanel();
+                showSyncOverview();
+                liveStatusHandler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        syncLoadInFlight = false;
+                        if (syncLoadPending) {
+                            syncLoadPending = false;
+                            loadSyncOverview();
+                        }
+                    }
+                }, 1000L);
+            }
+        });
+    }
+
+    private void showSyncOverview() {
+        syncLastValue.setText(syncLastMillis <= 0L ? "Never"
+                : new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date(syncLastMillis)));
+        syncEventsValue.setText(String.format(Locale.US, "%,d", syncOverview.events));
+        syncContactsValue.setText(String.format(Locale.US, "%,d", syncOverview.contacts));
+        syncUnusableValue.setText(String.format(Locale.US, "%,d", syncOverview.unusable));
+        final List<DavManager.Problem> problems = syncOverview.problems;
+        syncCheckValue.setText(!problems.isEmpty() ? problems.size() + (problems.size() == 1 ? " item" : " items")
+                : syncOverview.checked ? "No differences" : "Not yet");
+        syncCheckValue.setTextColor(problems.isEmpty() ? COLOR_TEXT_DIM : COLOR_BAD);
+        View row = (View) syncCheckValue.getParent();
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                showSyncCheck(problems);
+            }
+        });
+        renderSyncHistory(false);
+    }
+
+    private void showSyncCheck(List<DavManager.Problem> problems) {
+        StringBuilder text = new StringBuilder("For everything on your server, this app works out what it would write "
+                + "back after an edit, without sending anything, and looks for details that would get lost.\n\n");
+        if (problems.isEmpty()) {
+            text.append(syncOverview.checked ? "Nothing would get lost." : "Nothing has been checked yet.");
+        }
+        for (int i = 0; i < problems.size() && i < 100; i++) {
+            text.append(i == 0 ? "" : "\n\n").append(problems.get(i).title).append('\n')
+                    .append(problems.get(i).details);
+        }
+        if (problems.size() > 100) {
+            text.append("\n\nand ").append(problems.size() - 100).append(" more");
+        }
+        OpenVpnConfirmDialog.info(this, "Self-check", text.toString());
+    }
+
+    private void renderSyncHistory(boolean force) {
+        List<DavHistoryStore.Entry> all = syncOverview.history;
+        int count = all.size();
+        syncHistorySection.setVisibility(count > 0 ? View.VISIBLE : View.GONE);
+        int pages = Math.max(1, (count + NOTIFICATION_HISTORY_PAGE_SIZE - 1) / NOTIFICATION_HISTORY_PAGE_SIZE);
+        syncHistoryPage = clamp(syncHistoryPage, 0, pages - 1);
+        int start = syncHistoryPage * NOTIFICATION_HISTORY_PAGE_SIZE;
+        int end = Math.min(start + NOTIFICATION_HISTORY_PAGE_SIZE, count);
+        syncHistoryPageRow.setVisibility(pages > 1 ? View.VISIBLE : View.GONE);
+        syncHistoryPageLabel.setText("Page " + (syncHistoryPage + 1) + " of " + pages + "\n" + (start + 1) + "–" + end
+                + " of " + count);
+        applyButtonState(syncHistoryPrevButton, syncHistoryPage > 0,
+                COLOR_NEUTRAL_CONTAINER, COLOR_NEUTRAL_ON_CONTAINER);
+        applyButtonState(syncHistoryNextButton, syncHistoryPage < pages - 1,
+                COLOR_NEUTRAL_CONTAINER, COLOR_NEUTRAL_ON_CONTAINER);
+
+        StringBuilder key = new StringBuilder().append(syncHistoryPage).append('@').append(count);
+        for (DavHistoryStore.Entry entry : all.subList(start, end)) {
+            key.append('|').append(entry.id);
+        }
+        if (!force && key.toString().equals(renderedSyncHistoryKey)) {
+            return;
+        }
+        renderedSyncHistoryKey = key.toString();
+        syncHistoryList.removeAllViews();
+        for (DavHistoryStore.Entry entry : all.subList(start, end)) {
+            addSyncHistoryEntry(entry);
+        }
+    }
+
+    /** A card like the other History lists have. Tapping one that keeps a copy shows what the copy holds. */
+    private void addSyncHistoryEntry(final DavHistoryStore.Entry entry) {
+        LinearLayout item = newColumn();
+        item.setPadding(dp(15), dp(13), dp(15), dp(14));
+        item.setBackground(Ui.roundedFill(COLOR_SURFACE, dp(18), dp(1), COLOR_BORDER));
+        Ui.elevate(item, 1f);
+
+        LinearLayout meta = newRow();
+        item.addView(meta, matchWrapParams());
+        TextView place = historyText(entry.place.toUpperCase(Locale.US), 10.5f, COLOR_PRIMARY, true);
+        place.setLetterSpacing(0.1f);
+        place.setSingleLine(true);
+        place.setEllipsize(TextUtils.TruncateAt.END);
+        meta.addView(place, inRow(meta, 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView time = historyText(formatHistoryTime(entry.timestampMillis), 11.5f, COLOR_TEXT_FAINT, false);
+        time.setSingleLine(true);
+        meta.addView(time, inRow(meta, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0f));
+        final ImageView chevron = Ui.icon(this, R.drawable.ic_chevron_right, 16, COLOR_TEXT_FAINT);
+        final boolean expandable = !entry.copy.isEmpty();
+        chevron.setVisibility(expandable ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams chevronLp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        chevronLp.leftMargin = dp(4);
+        meta.addView(chevron, chevronLp);
+
+        item.addView(historyText(entry.title, 15, COLOR_TEXT, true), topMarginParams(8));
+        final TextView body = historyText("", 13, COLOR_TEXT_DIM, false);
+        body.setLineSpacing(0, 1.2f);
+        item.addView(body, topMarginParams(5));
+        showSyncHistoryText(entry, body, chevron);
+
+        setSwipeToClear(item, new Runnable() {
+            @Override
+            public void run() {
+                expandedSyncHistoryIds.remove(entry.id);
+                renderedSyncHistoryKey = null;
+                DavManager.onWorker(MainActivity.this, "Clearing a History entry", new Runnable() {
+                    @Override
+                    public void run() {
+                        DavHistoryStore.removeById(MainActivity.this, entry.id);
+                    }
+                });
+            }
+        }, !expandable ? null : new Runnable() {
+            @Override
+            public void run() {
+                if (!expandedSyncHistoryIds.remove(entry.id)) {
+                    expandedSyncHistoryIds.add(entry.id);
+                }
+                showSyncHistoryText(entry, body, chevron);
+            }
+        }, null, null);
+
+        LinearLayout.LayoutParams itemLp = matchWrapParams();
+        if (syncHistoryList.getChildCount() > 0) {
+            itemLp.topMargin = dp(10);
+        }
+        syncHistoryList.addView(item, itemLp);
+    }
+
+    private void showSyncHistoryText(DavHistoryStore.Entry entry, TextView body, ImageView chevron) {
+        boolean expanded = expandedSyncHistoryIds.contains(entry.id);
+        String text = entry.detail;
+        if (expanded) {
+            String copy = DavCopy.describe(this, entry.copy);
+            text += (copy.isEmpty() ? "" : "\n\n" + copy) + "\n\nThis copy is kept here until "
+                    + new SimpleDateFormat("d MMMM", Locale.US)
+                    .format(new Date(entry.timestampMillis + DavHistoryStore.KEEP_MILLIS)) + ".";
+        }
+        body.setText(text);
+        chevron.setRotation(expanded ? -90f : 90f);
+        chevron.setContentDescription(expanded ? "Show less" : "Show more");
+    }
+
+    private void turnSyncHistoryPage(int by) {
+        syncHistoryPage += by;
+        renderSyncHistory(true);
+        final ScrollView scroll = pagesById.get("sync").scroll;
+        scroll.post(new Runnable() {
+            @Override
+            public void run() {
+                scroll.smoothScrollTo(0, syncHistorySection.getTop());
+            }
+        });
+    }
+
+    /** Asks first when the list holds the only copy of something that was removed or put back. */
+    private void askToClearSyncHistory() {
+        int copies = 0;
+        for (DavHistoryStore.Entry entry : syncOverview.history) {
+            copies += entry.copy.isEmpty() ? 0 : 1;
+        }
+        if (copies == 0) {
+            clearSyncHistory();
+            return;
+        }
+        OpenVpnConfirmDialog.show(this, "Clear History?", String.format(Locale.US, copies == 1
+                        ? "It holds %,d saved copy of an event or contact as it was before a change. It is deleted for good."
+                        : "It holds %,d saved copies of events and contacts as they were before a change. They are "
+                                + "deleted for good.", copies),
+                "Clear", true, new OpenVpnConfirmDialog.Listener() {
+                    @Override
+                    public void onConfirm() {
+                        clearSyncHistory();
+                    }
+                });
+    }
+
+    private void clearSyncHistory() {
+        expandedSyncHistoryIds.clear();
+        DavManager.onWorker(this, "Clearing History", new Runnable() {
+            @Override
+            public void run() {
+                DavHistoryStore.clear(MainActivity.this);
+            }
+        });
+        LogStore.append(this, "ui", "Sync history cleared");
+        Toast.makeText(this, "History cleared", Toast.LENGTH_SHORT).show();
+    }
+
+    private void registerSyncReceiver() {
+        if (syncReceiver != null) {
+            return;
+        }
+        syncReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (DavStateStore.ACTION_CHANGED.equals(intent.getAction())) {
+                    refreshSyncPanel();
+                }
+                loadSyncOverview();
+            }
+        };
+        IntentFilter filter = new IntentFilter(DavStateStore.ACTION_CHANGED);
+        filter.addAction(DavHistoryStore.ACTION_CHANGED);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(syncReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(syncReceiver, filter);
+        }
+    }
+
+    private void unregisterSyncReceiver() {
+        if (syncReceiver == null) {
+            return;
+        }
+        try {
+            unregisterReceiver(syncReceiver);
+        } catch (RuntimeException ignored) {
+        }
+        syncReceiver = null;
+    }
+
     private void buildRebootPanel() {
         Panel frame = addPage("reboot", "Alerts & automation", "Reboot Automation",
                 "Restart the phone on a schedule, from a matching notification, or on command.",
@@ -2635,6 +3635,15 @@ public final class MainActivity extends Activity {
         button.setMinHeight(dp(40));
         button.setMinimumHeight(dp(40));
         button.setPadding(dp(10), dp(6), dp(10), dp(6));
+        return button;
+    }
+
+    /** With large text on a narrow phone, the words of a button shrink instead of being cut off. */
+    private Button shrinking(Button button) {
+        // Android leaves the size alone while a text may run on to the side.
+        button.setSingleLine(false);
+        button.setMaxLines(1);
+        button.setAutoSizeTextTypeUniformWithConfiguration(8, 14, 1, TypedValue.COMPLEX_UNIT_SP);
         return button;
     }
 
@@ -4550,6 +5559,7 @@ public final class MainActivity extends Activity {
             }
         }
         refreshRemoteLinkStatistics();
+        refreshSyncAge();
     }
 
     // ============================================================
@@ -4814,6 +5824,7 @@ public final class MainActivity extends Activity {
         if ("settings".equals(tag)) return 0xFFA7C7E7;
         if ("volume".equals(tag)) return 0xFFB8F2C2;
         if ("vpn".equals(tag)) return 0xFFA8B4FF;
+        if ("sync".equals(tag)) return 0xFFF6D488;
         return 0xFFE3EBD9;
     }
 
@@ -5317,6 +6328,7 @@ public final class MainActivity extends Activity {
         refreshOpenVpnPanel();
         refreshVncPanel();
         refreshBeaconPanel();
+        refreshSyncPanel();
         setEnabledPill(rebootPill, switchValue(rebootAutomationEnabledSwitch, config.rebootAutomationEnabled()));
         setRemoteLinkPill(RemoteLinkStateStore.isConnected(this));
         refreshRemoteLinkStatistics();
@@ -5349,6 +6361,16 @@ public final class MainActivity extends Activity {
         boolean beaconEnabled = switchValue(beaconEnabledSwitch, config.beaconEnabled());
         boolean bluetoothAdvertise = !beaconEnabled || PermissionState.hasBluetoothAdvertise(this);
         boolean bluetoothOn = !beaconEnabled || BeaconAdvertiser.isBluetoothOn(this);
+        boolean syncsCalendars = false;
+        boolean syncsContacts = false;
+        if (DavAccounts.enabled(this)) {
+            for (DavAccounts.Account account : DavAccounts.read(this)) {
+                syncsCalendars |= account.wantsCalendars();
+                syncsContacts |= account.wantsContacts();
+            }
+        }
+        boolean calendarAccess = !syncsCalendars || PermissionState.hasCalendar(this);
+        boolean contactsAccess = !syncsContacts || PermissionState.hasContacts(this);
         boolean hiddenWifiMonitorNeedsAccessibility = tracking
                 && switchValue(postOnWifiChangeSwitch, config.postOnWifiChange())
                 && !switchValue(showWifiMonitorNotificationSwitch, config.showWifiMonitorNotification())
@@ -5369,7 +6391,9 @@ public final class MainActivity extends Activity {
                 && dndAccess
                 && vpnConsent
                 && bluetoothAdvertise
-                && bluetoothOn;
+                && bluetoothOn
+                && calendarAccess
+                && contactsAccess;
         setPillState(
                 permissionsPill,
                 allPermissionsOk ? "ALL OK" : "ATTENTION",
@@ -5396,6 +6420,12 @@ public final class MainActivity extends Activity {
         if (beaconEnabled) {
             statusRow("Bluetooth advertise", bluetoothAdvertise, "bluetooth_permission");
             statusRow("Bluetooth on", bluetoothOn, "bluetooth_settings");
+        }
+        if (syncsCalendars) {
+            statusRow("Calendar", calendarAccess, "sync_access");
+        }
+        if (syncsContacts) {
+            statusRow("Contacts", contactsAccess, "sync_access");
         }
         if (hiddenWifiMonitorNeedsAccessibility) {
             statusRow("Hidden Wi-Fi monitor", false, "accessibility_settings");
@@ -7345,7 +8375,7 @@ public final class MainActivity extends Activity {
 
     /** The tiles on the overview that carry a switch. */
     private static final String[] SWITCH_TILES = {
-            "remote_link", "vpn", "vnc", "beacon", "gps", "notification_backup", "alerts",
+            "remote_link", "vpn", "vnc", "beacon", "sync", "gps", "notification_backup", "alerts",
             "battery", "reboot", "upgrade", "log"};
 
     /** The page switches that say whether a feature is on. None for features that are started and stopped. */
@@ -7357,6 +8387,8 @@ public final class MainActivity extends Activity {
                 return new ToggleSwitch[]{vncEnabledSwitch};
             case "beacon":
                 return new ToggleSwitch[]{beaconEnabledSwitch};
+            case "sync":
+                return new ToggleSwitch[]{syncEnabledSwitch};
             case "notification_backup":
                 return new ToggleSwitch[]{notificationBackupEnabledSwitch};
             case "alerts":
@@ -7496,6 +8528,9 @@ public final class MainActivity extends Activity {
         } else if (fix == Readiness.FIX_NOTIFICATIONS) {
             pendingEnableRequest = REQUEST_NOTIFICATIONS;
             requestNotificationPermission();
+        } else if (fix == Readiness.FIX_CALENDAR_CONTACTS) {
+            pendingEnableRequest = REQUEST_SYNC_ACCESS;
+            requestSyncAccess();
         } else {
             pendingEnableId = "";
         }
@@ -8306,6 +9341,7 @@ public final class MainActivity extends Activity {
         BeaconManager.stop(context);
         NetworkMonitorService.stop(context);
         RemoteLinkManager.stop(context);
+        DavManager.stop(context);
         long deadline = System.currentTimeMillis() + 3_000L;
         while (System.currentTimeMillis() < deadline
                 && (RemoteLinkService.isRunning() || OpenVpnService.isActive()
@@ -8347,6 +9383,7 @@ public final class MainActivity extends Activity {
         BeaconManager.refresh(this, "backup-restore");
         OpenVpnManager.sync(this, "backup-restore");
         VncManager.sync(this, "backup-restore");
+        DavManager.sync(this, "backup-restore");
     }
 
     private void openIntent(Intent intent) {
@@ -8457,6 +9494,9 @@ public final class MainActivity extends Activity {
         LogStore.append(this, "ui", "Permission result request=" + requestCode);
         if (requestCode == REQUEST_BLUETOOTH_ADVERTISE && PermissionState.hasBluetoothAdvertise(this)) {
             BeaconManager.sync(this, "advertise-permission-granted");
+        }
+        if (requestCode == REQUEST_SYNC_ACCESS) {
+            syncAccessAnswered();
         }
         refreshStatusAndLog();
         finishPendingEnable(requestCode);
@@ -8582,6 +9622,35 @@ public final class MainActivity extends Activity {
                     scrollToNotificationBackupHistory();
                 } else if ("clear_backup_history".equals(command)) {
                     clearNotificationBackupHistory();
+                } else if ("sync_access".equals(command)) {
+                    requestSyncAccess();
+                } else if ("sync_status_fix".equals(command)) {
+                    fixSyncStatus();
+                } else if ("sync_sign_in".equals(command)) {
+                    startSyncSignIn();
+                } else if ("sync_other_server".equals(command)) {
+                    syncOtherServer = !syncOtherServer;
+                    refreshSyncPanel();
+                } else if ("sync_sign_in_next".equals(command)) {
+                    if (DavSignIn.phase() == DavSignIn.CONFIRM_HOST) {
+                        DavSignIn.confirmHost(MainActivity.this);
+                    } else {
+                        openSyncBrowser();
+                    }
+                } else if ("sync_sign_in_cancel".equals(command)) {
+                    DavSignIn.cancel(MainActivity.this);
+                    closeSyncSignIn();
+                    refreshSyncPanel();
+                } else if ("sync_add_account".equals(command)) {
+                    openSyncSignIn(null);
+                } else if ("sync_history_refresh".equals(command)) {
+                    loadSyncOverview();
+                } else if ("sync_history_clear".equals(command)) {
+                    askToClearSyncHistory();
+                } else if ("sync_history_prev".equals(command)) {
+                    turnSyncHistoryPage(-1);
+                } else if ("sync_history_next".equals(command)) {
+                    turnSyncHistoryPage(1);
                 } else if ("refresh_log".equals(command)) {
                     refreshStatusAndLog();
                 } else if ("clear_log".equals(command)) {

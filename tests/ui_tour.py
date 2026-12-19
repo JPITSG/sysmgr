@@ -25,9 +25,9 @@ import xml.etree.ElementTree as ET
 from PIL import Image, ImageChops, ImageStat
 
 PACKAGE = "com.jpitsg.sysman"
-PAGES = ["Remote Link", "OpenVPN", "VNC Server", "Beacon", "GPS Logger", "Notification History",
-         "Notification Backup", "High Priority Alerts", "Battery Alerts", "Volume Control",
-         "Reboot Automation", "Permissions", "Backup", "Upgrade", "Log", "Appearance"]
+PAGES = ["Remote Link", "OpenVPN", "VNC Server", "Beacon", "Calendar & Contacts", "GPS Logger",
+         "Notification History", "Notification Backup", "High Priority Alerts", "Battery Alerts",
+         "Volume Control", "Reboot Automation", "Permissions", "Backup", "Upgrade", "Log", "Appearance"]
 
 
 class Device:

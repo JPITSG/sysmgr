@@ -21,21 +21,33 @@ final class OpenVpnConfirmDialog {
 
     static void show(Context context, String title, String message, String confirmLabel,
                      boolean danger, Listener listener) {
-        new ConfirmDialog(context, title, message, confirmLabel, danger, listener).show();
+        show(context, title, message, "Cancel", confirmLabel, danger, listener);
+    }
+
+    static void show(Context context, String title, String message, String cancelLabel, String confirmLabel,
+                     boolean danger, Listener listener) {
+        new ConfirmDialog(context, title, message, cancelLabel, confirmLabel, danger, listener).show();
+    }
+
+    /** Only something to read, with a button to close it. */
+    static void info(Context context, String title, String message) {
+        new ConfirmDialog(context, title, message, "Close", null, false, null).show();
     }
 
     private static final class ConfirmDialog extends FittedDialog {
         private final String title;
         private final String message;
+        private final String cancelLabel;
         private final String confirmLabel;
         private final boolean danger;
         private final Listener listener;
 
-        ConfirmDialog(Context context, String title, String message, String confirmLabel,
+        ConfirmDialog(Context context, String title, String message, String cancelLabel, String confirmLabel,
                       boolean danger, Listener listener) {
             super(context, Ui.DIALOG_WIDTH_FRACTION, 0f);
             this.title = title;
             this.message = message;
+            this.cancelLabel = cancelLabel;
             this.confirmLabel = confirmLabel;
             this.danger = danger;
             this.listener = listener;
@@ -62,12 +74,17 @@ final class OpenVpnConfirmDialog {
             buttons.setOrientation(LinearLayout.HORIZONTAL);
             buttons.setGravity(Gravity.END);
 
-            buttons.addView(Ui.neutralButton(c, "Cancel", new View.OnClickListener() {
+            buttons.addView(Ui.neutralButton(c, cancelLabel, new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     dismiss();
                 }
             }), buttonParams(c, false));
+            root.addView(buttons, Ui.matchWrap());
+            setContentView(root);
+            if (confirmLabel == null) {
+                return;
+            }
 
             final View.OnClickListener confirmClick = new View.OnClickListener() {
                 @Override
@@ -80,9 +97,6 @@ final class OpenVpnConfirmDialog {
                     ? Ui.dangerButton(c, confirmLabel, confirmClick)
                     : Ui.primaryButton(c, confirmLabel, confirmClick);
             buttons.addView(confirm, buttonParams(c, true));
-
-            root.addView(buttons, Ui.matchWrap());
-            setContentView(root);
         }
     }
 

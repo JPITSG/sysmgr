@@ -21,6 +21,7 @@ final class Readiness {
     static final int FIX_LOCATION = 1;
     static final int FIX_BLUETOOTH = 2;
     static final int FIX_NOTIFICATIONS = 3;
+    static final int FIX_CALENDAR_CONTACTS = 4;
 
     /** Why a feature cannot be switched on yet. */
     static final class Block {
@@ -58,6 +59,8 @@ final class Readiness {
                 return vnc(app, config);
             case "beacon":
                 return beacon(app, config);
+            case "sync":
+                return sync(app);
             case "gps":
                 return gps(app, config);
             case "notification_backup":
@@ -202,6 +205,12 @@ final class Readiness {
             return new Block("add a battery rule that broadcasts first");
         }
         return null;
+    }
+
+    private static Block sync(Context app) {
+        String reason = DavManager.blocked(app);
+        return reason == null ? null : new Block(reason,
+                DavManager.missingAccess(app).length > 0 ? FIX_CALENDAR_CONTACTS : FIX_NONE);
     }
 
     private static Block gps(Context app, Config config) {
