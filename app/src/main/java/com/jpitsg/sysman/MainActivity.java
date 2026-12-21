@@ -52,7 +52,6 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.method.ScrollingMovementMethod;
 import android.text.style.ForegroundColorSpan;
-import android.text.style.StyleSpan;
 import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -2326,14 +2325,7 @@ public final class MainActivity extends Activity {
     private void refreshSyncAge() {
         boolean on = syncEnabledSwitch.isChecked();
         setTileDetail("sync", syncLastMillis < 0L ? "Not set up" : !on ? "Not enabled"
-                : syncLastMillis == 0L ? "Not synced yet" : "Synced " + ago(syncLastMillis));
-    }
-
-    private static String ago(long millis) {
-        long minutes = Math.max(0L, System.currentTimeMillis() - millis) / 60_000L;
-        return minutes < 1L ? "just now" : minutes < 60L ? minutes + " min ago"
-                : minutes < 24L * 60L ? minutes / 60L + " h ago"
-                : minutes < 48L * 60L ? "1 day ago" : minutes / (24L * 60L) + " days ago";
+                : syncLastMillis == 0L ? "Not synced yet" : "Synced " + Ui.ago(syncLastMillis));
     }
 
     private void refreshSyncStatusCard(List<DavAccounts.Account> accounts, boolean on, String state) {
@@ -3301,7 +3293,7 @@ public final class MainActivity extends Activity {
         addRowButton(row, backUpButton);
         addRowButton(row, restoreBackupButton);
         addNote(actions, "Needs a connected Remote Link and a server with backups enabled. "
-                + "Restoring replaces everything on this phone with the saved copy.");
+                + "Restoring replaces everything on this phone with the backup you choose.");
     }
 
     private void buildPermissionsPanel() {
@@ -9254,46 +9246,26 @@ public final class MainActivity extends Activity {
 
     /** @param unsent changes to events and contacts that the restored settings may know nothing about */
     private void confirmSystemRestore(int unsent) {
-        CharSequence message = TextUtils.concat(latestBackup(),
-                "\n\nThis replaces all System Manager settings, credentials, history, logs, and VPN files with what is "
-                        + "in this backup."
-                        + (unsent == 0 ? "" : "\n\n" + unsentChanges(unsent) + " not on your calendar and contacts "
-                        + "server yet. Sync them first, or they may never get there."));
-        OpenVpnConfirmDialog.show(this, "Restore backup?", message,
-                "Restore", true, new OpenVpnConfirmDialog.Listener() {
-                    @Override
-                    public void onConfirm() {
-                        startSystemRestore();
-                    }
-                });
+        String message = "This replaces all System Manager settings, credentials, history, logs, and VPN files with "
+                + "the backup you choose."
+                + (unsent == 0 ? "" : "\n\n" + unsentChanges(unsent) + " not on your calendar and contacts "
+                + "server yet. Sync them first, or they may never get there.");
+        new RestoreBackupDialog(this, message, latestBackupMillis(), new RestoreBackupDialog.Listener() {
+            @Override
+            public void onRestore(RemoteBackupClient.Backup backup) {
+                startSystemRestore(backup);
+            }
+        }).show();
     }
 
-    /** Which backup Restore brings back, as a paragraph with its date standing out. */
-    private CharSequence latestBackup() {
-        long madeAt = latestBackupMillis();
-        long size = SystemBackupStateStore.backupSizeBytes(this);
-        SpannableStringBuilder text = new SpannableStringBuilder("Latest backup: ");
-        int start = text.length();
-        text.append(madeAt <= 0L ? "date unknown"
-                : new SimpleDateFormat("d MMMM yyyy, HH:mm", Locale.US).format(new Date(madeAt)));
-        text.setSpan(new StyleSpan(Typeface.BOLD), start, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        text.setSpan(new ForegroundColorSpan(Ui.COLOR_TEXT), start, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        String age = madeAt <= 0L ? "" : ago(madeAt);
-        String sizeText = size <= 0L ? "" : OpenVpnService.formatBytes(size);
-        if (!age.isEmpty() || !sizeText.isEmpty()) {
-            text.append('\n').append(age).append(age.isEmpty() || sizeText.isEmpty() ? "" : " · ").append(sizeText);
-        }
-        return text;
-    }
-
-    private void startSystemRestore() {
+    private void startSystemRestore(final RemoteBackupClient.Backup backup) {
         if (!canUseRemoteBackup(true)) {
             return;
         }
         final Context app = getApplicationContext();
         backupOperationInFlight = true;
         backupRestoreInFlight = true;
-        LogStore.append(app, "backup", "Restore started");
+        LogStore.append(app, "backup", "Restore started backup=" + (backup.id.isEmpty() ? "latest" : backup.id));
         refreshSystemBackupStatus();
         Toast.makeText(this, "Restoring from Remote Link", Toast.LENGTH_SHORT).show();
 
@@ -9305,7 +9277,7 @@ public final class MainActivity extends Activity {
                 SystemBackupArchive.RestoreResult result = null;
                 final boolean[] servicesStopped = {false};
                 try {
-                    archive = RemoteBackupClient.download(app);
+                    archive = RemoteBackupClient.download(app, backup);
                     result = SystemBackupArchive.restore(app, archive, new Runnable() {
                         @Override
                         public void run() {

@@ -143,9 +143,9 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
   all app preferences, credentials, notification history and images, the app
   log, queued notification backups, and the complete OpenVPN profile. Synced
   calendars and contacts aren't included: they are downloaded again. The server
-  keeps the five most recent backups; Restore brings back the latest one. The app
-  shows first when that one was made, and whether some of your changes to
-  calendars and contacts haven't reached their server yet.
+  keeps the five most recent backups, and Restore lists them with their date and
+  size to choose from. The app says first if some of your changes to calendars
+  and contacts haven't reached their server yet.
 - **Remote Link quality tests** — measure average round-trip latency over a
   10-second sample window with live results, then measure both directions with
   live byte progress during a sequential exact 1 MiB upload to sysmgrd and
@@ -217,7 +217,8 @@ Run `python3 tests/test_dav_sync.py` to check Calendar & Contacts without a
 phone or a server: reading and rewriting events and contacts, time zones, the
 HTTP and XML handling, and the sync itself with random changes and interruptions.
 
-Run `python3 tests/test_backup_keep.py` to check which backups the server keeps.
+Run `python3 tests/test_backup_keep.py` to check which backups the server keeps,
+lists and sends.
 It needs Node.js and openssl, and uploads to a private copy of sysmgrd on
 127.0.0.1 with its own control socket, so a running sysmgrd isn't disturbed.
 
@@ -306,10 +307,10 @@ unless the Remote Link is connected and this option is configured.
 The configured file is always the latest backup. The four before it stay in the
 same folder, named after the moment (UTC) they were stored, for example
 `sysmgr.backup.20260102T030405678Z.tar.gz`; anything older is removed after the
-next successful upload. To go back to one of them, copy it over the configured
-file with `cp -p`, which keeps the date the app shows, and restore in the app.
-That replaces the latest backup, so copy that one elsewhere first if you still
-want it. sysmgrd needs no restart.
+next successful upload. `/backups` lists what there is as JSON, latest first,
+with the `id`, `stored_at_ms` and `bytes` of each; `/backups/<id>` sends that one,
+and `/backup` always sends the latest. An id keeps meaning the same backup when
+newer ones arrive.
 
 In-app upgrades are enabled with `--upgradeapk=<path>` (or
 `upgradeapk /path/to/SystemManager.apk` in the config file). When configured,

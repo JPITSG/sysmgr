@@ -495,11 +495,10 @@ public final class RemoteLinkService extends Service {
                             this,
                             json.optBoolean("backup", false),
                             json.optBoolean("backup_exists", false),
-                            json.optLong("backup_mtime", 0L),
-                            json.optLong("backup_size", 0L));
+                            json.optLong("backup_mtime", 0L));
                 } else if ("hello_ack".equals(type)) {
                     // An older daemon does not advertise full-backup support.
-                    SystemBackupStateStore.setServerState(this, false, false, 0L, 0L);
+                    SystemBackupStateStore.setServerState(this, false, false, 0L);
                 }
                 if (json.has("upgrade_apk")) {
                     applyUpgradeStatus(json);

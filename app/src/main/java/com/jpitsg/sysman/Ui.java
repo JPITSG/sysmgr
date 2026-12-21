@@ -286,6 +286,14 @@ final class Ui {
     }
 
     /** Rounded fill. cornerPx/strokePx are in pixels (use dp(context, ...) to convert). */
+    /** How long ago something was, in words. */
+    static String ago(long millis) {
+        long minutes = Math.max(0L, System.currentTimeMillis() - millis) / 60_000L;
+        return minutes < 1L ? "just now" : minutes < 60L ? minutes + " min ago"
+                : minutes < 24L * 60L ? minutes / 60L + " h ago"
+                : minutes < 48L * 60L ? "1 day ago" : minutes / (24L * 60L) + " days ago";
+    }
+
     static GradientDrawable roundedFill(int color, int cornerPx, int strokePx, int strokeColor) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);
@@ -712,7 +720,7 @@ final class Ui {
         return t;
     }
 
-    static TextView dialogSubtitle(Context c, CharSequence text) {
+    static TextView dialogSubtitle(Context c, String text) {
         TextView t = new TextView(c);
         t.setText(text);
         t.setTextSize(13);

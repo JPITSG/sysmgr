@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upload backups to a private copy of sysmgrd and check which ones it keeps.
+"""Upload backups to a private copy of sysmgrd and check which ones it keeps, lists and sends.
 
 Requires Python 3, Node.js and openssl (sysmgrd makes its own certificate). No phone and no
 network: the daemon listens on 127.0.0.1 only, and everything lives in a temporary folder.
@@ -8,6 +8,7 @@ import base64
 import calendar
 import hashlib
 import http.client
+import json
 import os
 from pathlib import Path
 import re
@@ -77,13 +78,13 @@ class Daemon:
         self.process.terminate()
         self.process.wait(20)
 
-    def request(self, method, body=None, headers=None):
+    def request(self, method, body=None, headers=None, path="/backup"):
         context = ssl.create_default_context()
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
         connection = http.client.HTTPSConnection("127.0.0.1", self.port, timeout=20, context=context)
         try:
-            connection.request(method, "/backup", body, {**AUTH, **(headers or {})})
+            connection.request(method, path, body, {**AUTH, **(headers or {})})
             response = connection.getresponse()
             return response.status, response.read(), response.headers
         finally:
@@ -92,6 +93,17 @@ class Daemon:
     def upload(self, body, digest=None):
         time.sleep(0.003)  # so that no two are from the same millisecond
         return self.request("PUT", body, {"X-Backup-Sha256": digest or hashlib.sha256(body).hexdigest()})[0]
+
+    def listed(self):
+        status, body, headers = self.request("GET", path="/backups")
+        check(status == 200 and headers["Content-Type"].startswith("application/json"), "there is a list")
+        return json.loads(body)["backups"]
+
+    def sent(self, backup):
+        """What the server sends for one entry of its list."""
+        status, body, headers = self.request("GET", path="/backups/" + backup["id"])
+        check(status == 200 and len(body) == backup["bytes"] == int(headers["Content-Length"]), "it is sent in full")
+        return body
 
     def older(self):
         return [self.store / n for n in sorted((n for n in os.listdir(self.store) if KEPT.match(n)), reverse=True)]
@@ -106,6 +118,7 @@ class Daemon:
 def keeps_five(folder):
     with Daemon(folder) as d:
         check(d.request("GET")[0] == 404, "nothing to restore yet")
+        check(d.listed() == [], "nor to choose from")
         strangers = ["sysmgr.backup.2026-10-10.tar.gz", "sysmgr.backup.tar.gz.old", "sysmgr.backup.20260102T030405Z.tar.gz",
                      "other.20260102T030405678Z.tar.gz", "sysmgr.backup.20260102T030405678Z.tar.gz.part"]
         for name in strangers:
@@ -119,6 +132,7 @@ def keeps_five(folder):
             status, body, headers = d.request("GET")
             check((status, body) == (200, b"backup %d" % i), "a restore gets the latest one")
             check(int(headers["Content-Length"]) == len(body), "its size is right")
+            check([d.sent(b) for b in d.listed()] == expected, "each one can be chosen, the latest is listed first")
         files = [p for p in d.older() if p.is_file()]
         for path in files + [d.latest]:
             check(path.stat().st_mode & 0o777 == 0o600, "only the owner can read a backup")
@@ -131,6 +145,18 @@ def keeps_five(folder):
             check((d.store / name).read_text() == name, f"{name} isn't one of ours and stays")
         check((d.store / "sysmgr.backup.20200102T030405678Z.tar.gz").is_dir(), "neither is a folder")
 
+        listed = d.listed()
+        times = [b["stored_at_ms"] for b in listed]
+        check(times == sorted(times, reverse=True) and abs(times[0] / 1000 - time.time()) < 60, "newest first, by date")
+        check(d.request("HEAD", path="/backups")[:2] == (200, b""), "the list can be asked about")
+        for wrong in ("20200102T030405678Z", "nonsense", "", "../log", "..%2Flog", "sysmgr.backup.tar.gz", "2026-10-10"):
+            check(d.request("GET", path="/backups/" + wrong)[0] in (200, 404) and
+                  d.request("GET", path="/backups/" + wrong)[1] in (b"no such backup\n", b"sysmgrd\n",
+                                                                    b"this backup is no longer on the server\n"),
+                  f"{wrong!r} is no backup")
+        check(d.request("DELETE", path="/backups/" + listed[1]["id"])[0] == 405, "the list only gives")
+        check(d.request("GET", path="/backups", headers={"Authorization": "Basic eDp5"})[0] == 401, "to those who sign in")
+
         before = d.everything()
         check(d.upload(b"damaged", "0" * 64) == 400, "a damaged upload is refused")
         check(d.request("PUT", b"", {})[0] in (400, 413), "so is an empty one")
@@ -140,7 +166,12 @@ def keeps_five(folder):
             time.sleep(0.2)
         time.sleep(0.3)
         check(d.everything() == before, "a failed upload costs none of the kept backups")
+        chosen = d.listed()
         check(d.upload(b"backup 9") == 200, "and the next one works")
+        check([d.sent(b) for b in chosen[:4]] == [b"backup %d" % i for i in range(8, 4, -1)],
+              "an id from before still means the same backup, also that of the one that was the latest")
+        check(d.request("GET", path="/backups/" + chosen[4]["id"])[:2] ==
+              (404, b"this backup is no longer on the server\n"), "the one that had to go is not mistaken for another")
 
 
 def carries_on(folder):
@@ -157,13 +188,41 @@ def carries_on(folder):
         shutil.copy2(d.older()[0], d.latest)
         check(d.upload(b"two") == 200, "upload")
         check(d.contents() == [b"two"] + [b"from the version before"] * 2, "both stay, under different names")
+        check([d.sent(b) for b in d.listed()] == d.contents() and len({b["id"] for b in d.listed()}) == 3,
+              "and can be told apart")
 
         # Cut off between giving the current backup its second name and storing the new one.
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(d.latest.stat().st_mtime_ns // 10 ** 9))
         millis = d.latest.stat().st_mtime_ns // 10 ** 6 % 1000
         os.link(d.latest, d.store / f"sysmgr.backup.{stamp}{millis:03d}Z.tar.gz")
+        check([d.sent(b) for b in d.listed()] == [b"two"] + [b"from the version before"] * 2, "it is listed once")
         check(d.upload(b"three") == 200, "upload")
         check(d.contents() == [b"three", b"two"] + [b"from the version before"] * 2, "it is kept once, not twice")
+
+        d.latest.unlink()
+        check([d.sent(b) for b in d.listed()] == [b"two"] + [b"from the version before"] * 2,
+              "without the latest file the others are still there")
+        check(d.request("GET")[1] == b"two", "and the newest of them is the latest")
+
+
+def survives_removal(folder):
+    """A backup that is being sent when newer ones push it out arrives whole."""
+    with Daemon(folder) as d:
+        big = os.urandom(30_000_000)
+        check(d.upload(big) == 200, "upload")
+        with ssl._create_unverified_context().wrap_socket(socket.create_connection(("127.0.0.1", d.port), 20)) as s:
+            s.sendall(("GET /backups/%s HTTP/1.1\r\nHost: x\r\nAuthorization: %s\r\nConnection: close\r\n\r\n"
+                       % (d.listed()[0]["id"], AUTH["Authorization"])).encode())
+            data = s.recv(1000)
+            for i in range(5):
+                check(d.upload(b"newer %d" % i) == 200, "upload meanwhile")
+            check(big[:9] not in [p.read_bytes()[:9] for p in d.older()], "it is gone from the folder")
+            while True:
+                chunk = s.recv(1 << 20)
+                if not chunk:
+                    break
+                data += chunk
+        check(data.split(b"\r\n\r\n", 1)[1] == big, "and still arrives in full")
 
 
 def without_hard_links(folder):
@@ -186,7 +245,7 @@ fs.renameSync = (from, to) => {
 
 
 if __name__ == "__main__":
-    for test in (keeps_five, carries_on, without_hard_links):
+    for test in (keeps_five, carries_on, survives_removal, without_hard_links):
         with tempfile.TemporaryDirectory(prefix="sysmgr-backup-test-") as temporary:
             test(temporary)
     print(f"OK, {checks} checks")

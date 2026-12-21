@@ -19,12 +19,12 @@ final class OpenVpnConfirmDialog {
     private OpenVpnConfirmDialog() {
     }
 
-    static void show(Context context, String title, CharSequence message, String confirmLabel,
+    static void show(Context context, String title, String message, String confirmLabel,
                      boolean danger, Listener listener) {
         show(context, title, message, "Cancel", confirmLabel, danger, listener);
     }
 
-    static void show(Context context, String title, CharSequence message, String cancelLabel, String confirmLabel,
+    static void show(Context context, String title, String message, String cancelLabel, String confirmLabel,
                      boolean danger, Listener listener) {
         new ConfirmDialog(context, title, message, cancelLabel, confirmLabel, danger, listener).show();
     }
@@ -36,13 +36,13 @@ final class OpenVpnConfirmDialog {
 
     private static final class ConfirmDialog extends FittedDialog {
         private final String title;
-        private final CharSequence message;
+        private final String message;
         private final String cancelLabel;
         private final String confirmLabel;
         private final boolean danger;
         private final Listener listener;
 
-        ConfirmDialog(Context context, String title, CharSequence message, String cancelLabel, String confirmLabel,
+        ConfirmDialog(Context context, String title, String message, String cancelLabel, String confirmLabel,
                       boolean danger, Listener listener) {
             super(context, Ui.DIALOG_WIDTH_FRACTION, 0f);
             this.title = title;

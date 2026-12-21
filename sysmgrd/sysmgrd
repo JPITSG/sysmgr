@@ -8,6 +8,7 @@ const https = require('https');
 const net = require('net');
 const os = require('os');
 const path = require('path');
+const {pipeline} = require('stream');
 const {readApkVersion} = require('./apk-version');
 
 const CONTROL_SOCKET_PATH = '/tmp/sysmgrd.sock';
@@ -38,6 +39,8 @@ const NOTIF_STORE_MAX_FIELD = 4000;
 // How many recently-stored notification keys to remember for idempotent retries.
 const NOTIF_KEY_MEMORY = 5000;
 const BACKUP_HTTP_PATH = '/backup';
+// The list of all backups; one of them is at /backups/<id>.
+const BACKUPS_HTTP_PATH = '/backups';
 const UPGRADE_HTTP_PATH = '/upgrade.apk';
 const SYSTEM_MANAGER_PACKAGE = 'com.jpitsg.sysman';
 const UPGRADE_WATCH_DEBOUNCE_MS = 100;
@@ -492,8 +495,14 @@ function createBackupStore(parsedArgs) {
   return {enabled: true, path: target, upload: null};
 }
 
-// The newest backup always has the configured name. Older ones sit next to it, named after
+// The latest backup always has the configured name. Older ones sit next to it, named after
 // the moment (UTC) they were stored: sysmgr.backup.tar.gz -> sysmgr.backup.20260102T030405678Z.tar.gz
+// That moment is also the id a backup is asked for by. The latest one already goes by the id it
+// will have once it is an older one, so an id means the same backup however many are made since.
+function backupId(millis) {
+  return new Date(millis).toISOString().replace(/[-:.]/g, '');
+}
+
 function backupNameParts() {
   const base = path.basename(backupStore.path);
   const compound = base.match(/^(.+)(\.tar\.[^.]+)$/);
@@ -501,55 +510,86 @@ function backupNameParts() {
   return {stem: base.slice(0, base.length - extension.length), extension};
 }
 
-// The older backups, newest first. Only names this daemon gives count, so that nothing else
-// someone keeps in the same folder is ever taken for one and removed.
-function olderBackups() {
-  const directory = path.dirname(backupStore.path);
+function olderBackupPath(id) {
   const {stem, extension} = backupNameParts();
-  return fs.readdirSync(directory, {withFileTypes: true})
-    .filter((entry) => entry.isFile() && entry.name.startsWith(`${stem}.`) && entry.name.endsWith(extension) &&
-      /^\d{8}T\d{9}Z$/.test(entry.name.slice(stem.length + 1, entry.name.length - extension.length)))
-    .map((entry) => entry.name)
-    .sort()
-    .reverse()
-    .map((name) => path.join(directory, name));
+  return path.join(path.dirname(backupStore.path), `${stem}.${id}${extension}`);
 }
 
-// Gives the current backup a second name, under which it stays once the new one takes its
-// place. Until then it also keeps the configured name, so there is a latest backup at any
-// moment. Only storage without hard links has to do without it for that instant.
-function keepCurrentBackup() {
-  let current;
+function statOrNull(target) {
   try {
-    current = fs.statSync(backupStore.path);
+    return fs.statSync(target);
   } catch (err) {
     if (err.code === 'ENOENT') {
-      return '';
+      return null;
     }
     throw err;
   }
-  const {stem, extension} = backupNameParts();
-  for (let millis = Math.floor(current.mtimeMs); ; millis += 1) {
-    const stamp = new Date(millis).toISOString().replace(/[-:.]/g, '');
-    const kept = path.join(path.dirname(backupStore.path), `${stem}.${stamp}${extension}`);
-    try {
-      fs.linkSync(backupStore.path, kept);
-      return kept;
-    } catch (err) {
-      if (NO_HARD_LINKS.has(err.code) && !fs.existsSync(kept)) {
-        fs.renameSync(backupStore.path, kept);
-        return kept;
-      }
-      if (err.code !== 'EEXIST' && !NO_HARD_LINKS.has(err.code)) {
-        throw err;
-      }
-      const existing = fs.statSync(kept);
-      if (existing.dev === current.dev && existing.ino === current.ino) {
-        // Left from an attempt that was cut off before the new backup took its place.
-        return kept;
-      }
+}
+
+// The backup under the configured name, or null.
+function currentBackup() {
+  const stat = statOrNull(backupStore.path);
+  if (!stat || !stat.isFile()) {
+    return null;
+  }
+  for (let millis = Math.floor(stat.mtimeMs); ; millis += 1) {
+    const id = backupId(millis);
+    const taken = statOrNull(olderBackupPath(id));
+    // Two names for one file: an earlier attempt was cut off before the new backup took its place.
+    const kept = Boolean(taken) && taken.dev === stat.dev && taken.ino === stat.ino;
+    if (!taken || kept) {
+      return {id, path: backupStore.path, storedAt: millis, size: stat.size, kept};
     }
   }
+}
+
+// Only names this daemon gives count, so that nothing else someone keeps in the same folder is
+// ever taken for a backup and removed. Newest first.
+function olderBackups() {
+  const {stem, extension} = backupNameParts();
+  const found = [];
+  for (const entry of fs.readdirSync(path.dirname(backupStore.path), {withFileTypes: true})) {
+    const parts = entry.name.slice(stem.length + 1, entry.name.length - extension.length)
+      .match(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)(\d{3})Z$/);
+    if (!parts || !entry.isFile() || path.join(path.dirname(backupStore.path), entry.name) !== olderBackupPath(parts[0])) {
+      continue;
+    }
+    const [year, month, day, hour, minute, second, milli] = parts.slice(1).map(Number);
+    const storedAt = Date.UTC(year, month - 1, day, hour, minute, second, milli);
+    const stat = statOrNull(olderBackupPath(parts[0]));
+    if (stat && backupId(storedAt) === parts[0]) {
+      found.push({id: parts[0], path: olderBackupPath(parts[0]), storedAt, size: stat.size});
+    }
+  }
+  return found.sort((a, b) => b.storedAt - a.storedAt);
+}
+
+// Every backup there is, the latest one first.
+function availableBackups() {
+  const current = currentBackup();
+  return current ? [current].concat(olderBackups().filter((backup) => backup.id !== current.id)) : olderBackups();
+}
+
+// Gives the current backup its second name, under which it stays once the new one takes its
+// place. Until then it also keeps the configured name, so there is a latest backup at any
+// moment. Only storage without hard links has to do without it for that instant.
+function keepCurrentBackup() {
+  const current = currentBackup();
+  if (!current) {
+    return '';
+  }
+  const kept = olderBackupPath(current.id);
+  if (!current.kept) {
+    try {
+      fs.linkSync(backupStore.path, kept);
+    } catch (err) {
+      if (!NO_HARD_LINKS.has(err.code)) {
+        throw err;
+      }
+      fs.renameSync(backupStore.path, kept);
+    }
+  }
+  return kept;
 }
 
 // Makes an uploaded archive the latest backup. Returns the name the one before it now has.
@@ -569,8 +609,8 @@ function storeBackup(tempPath) {
 function removeSurplusBackups() {
   try {
     for (const surplus of olderBackups().slice(BACKUP_KEEP - 1)) {
-      fs.unlinkSync(surplus);
-      log(`backup removed path=${surplus} reason=surplus keep=${BACKUP_KEEP}`);
+      fs.unlinkSync(surplus.path);
+      log(`backup removed path=${surplus.path} reason=surplus keep=${BACKUP_KEEP}`);
     }
   } catch (err) {
     // The new backup is stored; the next one tries again.
@@ -773,21 +813,14 @@ function broadcastUpgradeStatus(store) {
 
 function backupInfo() {
   if (!backupStore.enabled) {
-    return {backup: false, backup_exists: false, backup_mtime: 0, backup_size: 0};
+    return {backup: false, backup_exists: false, backup_mtime: 0};
   }
   try {
-    const stat = fs.statSync(backupStore.path);
-    return {
-      backup: stat.isFile(),
-      backup_exists: stat.isFile(),
-      backup_mtime: stat.isFile() ? Math.round(stat.mtimeMs) : 0,
-      backup_size: stat.isFile() ? stat.size : 0
-    };
+    const latest = currentBackup() || olderBackups()[0];
+    return {backup: true, backup_exists: Boolean(latest), backup_mtime: latest ? latest.storedAt : 0};
   } catch (err) {
-    if (err.code !== 'ENOENT') {
-      log(`backup status failed path=${backupStore.path} error=${err.message}`);
-    }
-    return {backup: true, backup_exists: false, backup_mtime: 0, backup_size: 0};
+    log(`backup status failed path=${backupStore.path} error=${err.message}`);
+    return {backup: true, backup_exists: false, backup_mtime: 0};
   }
 }
 
@@ -1971,24 +2004,27 @@ function handleBackupUpload(req, res) {
   req.pipe(output);
 }
 
-function handleBackupDownload(req, res) {
+// Sends the backup with this id, or the latest one without an id.
+function handleBackupDownload(req, res, id) {
   if (!backupStore.enabled) {
     sendHttpError(res, 503, 'backup file is not configured');
     return;
   }
+  let backup;
+  let fd;
   let stat;
   try {
-    stat = fs.statSync(backupStore.path);
-    if (!stat.isFile()) {
-      throw new Error('backup target is not a regular file');
+    backup = availableBackups().find((candidate) => !id || candidate.id === id);
+    if (!backup) {
+      sendHttpError(res, 404, id ? 'this backup is no longer on the server' : 'no backup is available');
+      return;
     }
+    // Opened right away: a backup that is replaced or removed meanwhile is still sent in full.
+    fd = fs.openSync(backup.path, 'r');
+    stat = fs.fstatSync(fd);
   } catch (err) {
-    if (err.code === 'ENOENT') {
-      sendHttpError(res, 404, 'no backup is available');
-    } else {
-      sendHttpError(res, 500, 'could not read backup archive');
-      log(`backup download stat failed path=${backupStore.path} error=${err.message}`);
-    }
+    sendHttpError(res, 500, 'could not read backup archive');
+    log(`backup download failed path=${backupStore.path} id=${logValue(id)} error=${err.message}`);
     return;
   }
 
@@ -1996,20 +2032,45 @@ function handleBackupDownload(req, res) {
     'content-type': 'application/gzip',
     'content-length': stat.size,
     'content-disposition': 'attachment; filename="sysmgr.backup.tar.gz"',
-    'last-modified': stat.mtime.toUTCString(),
+    'last-modified': new Date(backup.storedAt).toUTCString(),
     'cache-control': 'no-store'
   });
   if (req.method === 'HEAD') {
+    fs.closeSync(fd);
     res.end();
     return;
   }
-  const input = fs.createReadStream(backupStore.path);
-  input.on('error', (err) => {
-    log(`backup download failed path=${backupStore.path} error=${err.message}`);
-    res.destroy();
+  pipeline(fs.createReadStream('', {fd}), res, (err) => {
+    if (err) {
+      log(`backup download failed path=${backup.path} error=${err.message}`);
+    } else {
+      log(`backup sent path=${backup.path} bytes=${stat.size}`);
+    }
   });
-  res.on('finish', () => log(`backup sent path=${backupStore.path} bytes=${stat.size}`));
-  input.pipe(res);
+}
+
+function handleBackupList(req, res) {
+  if (!backupStore.enabled) {
+    sendHttpError(res, 503, 'backup file is not configured');
+    return;
+  }
+  let backups;
+  try {
+    backups = availableBackups();
+  } catch (err) {
+    sendHttpError(res, 500, 'could not list the backups');
+    log(`backup list failed path=${backupStore.path} error=${err.message}`);
+    return;
+  }
+  const body = `${JSON.stringify({
+    backups: backups.map((backup) => ({id: backup.id, stored_at_ms: backup.storedAt, bytes: backup.size}))
+  })}\n`;
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store'
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
 }
 
 function handleBackupRequest(req, res) {
@@ -2018,11 +2079,29 @@ function handleBackupRequest(req, res) {
     return;
   }
   if (req.method === 'GET' || req.method === 'HEAD') {
-    handleBackupDownload(req, res);
+    handleBackupDownload(req, res, '');
     return;
   }
   res.writeHead(405, {'allow': 'GET, HEAD, PUT', 'content-length': '0'});
   res.end();
+}
+
+function handleBackupsRequest(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, {'allow': 'GET, HEAD', 'content-length': '0'});
+    res.end();
+    return;
+  }
+  if (pathname === BACKUPS_HTTP_PATH) {
+    handleBackupList(req, res);
+    return;
+  }
+  const id = pathname.slice(BACKUPS_HTTP_PATH.length + 1);
+  if (!id) {
+    sendHttpError(res, 404, 'no such backup');
+    return;
+  }
+  handleBackupDownload(req, res, id);
 }
 
 function handleUpgradeRequest(req, res) {
@@ -2088,6 +2167,11 @@ const server = https.createServer(tlsOptions, (req, res) => {
   if (pathname === BACKUP_HTTP_PATH) {
     log(`http backup ${req.method} from=${clientAddress(req.socket)} user=${credentials.username}`);
     handleBackupRequest(req, res);
+    return;
+  }
+  if (pathname === BACKUPS_HTTP_PATH || pathname.startsWith(`${BACKUPS_HTTP_PATH}/`)) {
+    log(`http backups ${req.method} path=${logValue(pathname)} from=${clientAddress(req.socket)} user=${credentials.username}`);
+    handleBackupsRequest(req, res, pathname);
     return;
   }
   if (pathname === UPGRADE_HTTP_PATH) {

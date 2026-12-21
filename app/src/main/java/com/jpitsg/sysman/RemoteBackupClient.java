@@ -3,6 +3,9 @@ package com.jpitsg.sysman;
 import android.content.Context;
 import android.util.Base64;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -18,6 +21,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -33,9 +38,55 @@ import javax.net.ssl.X509TrustManager;
 final class RemoteBackupClient {
     private static final int CONNECT_TIMEOUT_MILLIS = 10_000;
     private static final int TRANSFER_TIMEOUT_MILLIS = 5 * 60_000;
+    /** Someone is looking at an empty dialog meanwhile. */
+    private static final int LIST_TIMEOUT_MILLIS = 15_000;
     private static final int BUFFER_SIZE = 64 * 1024;
+    private static final String ACCEPT = "application/gzip, application/json";
 
     private RemoteBackupClient() {
+    }
+
+    /** One of the backups the server keeps. */
+    static final class Backup {
+        /** What the server calls it; empty for whichever is the latest, all an older sysmgrd can be asked for. */
+        final String id;
+        final long storedAtMillis;
+        /** 0 when unknown. */
+        final long sizeBytes;
+
+        Backup(String id, long storedAtMillis, long sizeBytes) {
+            this.id = id;
+            this.storedAtMillis = storedAtMillis;
+            this.sizeBytes = sizeBytes;
+        }
+    }
+
+    /** Every backup on the server, the latest one first, or null when its sysmgrd is too old to say. */
+    static List<Backup> list(Context context) throws Exception {
+        Context app = context.getApplicationContext();
+        HttpURLConnection connection = open(app, "GET", "/backups", "application/json");
+        connection.setReadTimeout(LIST_TIMEOUT_MILLIS);
+        try {
+            int status = connection.getResponseCode();
+            if (status < 200 || status >= 300) {
+                throw responseError(connection, status, "The server could not list its backups");
+            }
+            String type = connection.getContentType();
+            if (type == null || !type.startsWith("application/json")) {
+                // An older sysmgrd answers whatever it doesn't know with a line of plain text.
+                return null;
+            }
+            JSONArray array = new JSONObject(readResponseBody(connection.getInputStream())).getJSONArray("backups");
+            List<Backup> backups = new ArrayList<>();
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject backup = array.getJSONObject(i);
+                backups.add(new Backup(backup.getString("id"), backup.getLong("stored_at_ms"),
+                        backup.optLong("bytes", 0L)));
+            }
+            return backups;
+        } finally {
+            connection.disconnect();
+        }
     }
 
     static void upload(Context context, File archive) throws Exception {
@@ -43,7 +94,7 @@ final class RemoteBackupClient {
             throw new IOException("Backup archive is empty");
         }
         Context app = context.getApplicationContext();
-        HttpURLConnection connection = open(app, "PUT");
+        HttpURLConnection connection = open(app, "PUT", "/backup", ACCEPT);
         try {
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/gzip");
@@ -56,30 +107,32 @@ final class RemoteBackupClient {
             int status = connection.getResponseCode();
             if (status < 200 || status >= 300) {
                 if (status == HttpURLConnection.HTTP_UNAVAILABLE) {
-                    SystemBackupStateStore.setServerState(app, false, false, 0L, 0L);
+                    SystemBackupStateStore.setServerState(app, false, false, 0L);
                 }
                 throw responseError(connection, status, "Backup failed");
             }
             SystemBackupStateStore.setServerState(app, true, true,
-                    System.currentTimeMillis(), archive.length());
+                    System.currentTimeMillis());
             consume(connection);
         } finally {
             connection.disconnect();
         }
     }
 
-    static File download(Context context) throws Exception {
+    static File download(Context context, Backup backup) throws Exception {
         Context app = context.getApplicationContext();
-        HttpURLConnection connection = open(app, "GET");
+        // Asking by id also tells that this one is gone, instead of getting another one.
+        boolean latest = backup.id.isEmpty();
+        HttpURLConnection connection = open(app, "GET", latest ? "/backup" : "/backups/" + backup.id, ACCEPT);
         File target = new File(app.getCacheDir(),
                 "system-manager-restore-" + UUID.randomUUID().toString() + ".tar.gz");
         try {
             int status = connection.getResponseCode();
             if (status < 200 || status >= 300) {
-                if (status == HttpURLConnection.HTTP_NOT_FOUND) {
-                    SystemBackupStateStore.setServerState(app, true, false, 0L, 0L);
+                if (latest && status == HttpURLConnection.HTTP_NOT_FOUND) {
+                    SystemBackupStateStore.setServerState(app, true, false, 0L);
                 } else if (status == HttpURLConnection.HTTP_UNAVAILABLE) {
-                    SystemBackupStateStore.setServerState(app, false, false, 0L, 0L);
+                    SystemBackupStateStore.setServerState(app, false, false, 0L);
                 }
                 throw responseError(connection, status,
                         status == HttpURLConnection.HTTP_NOT_FOUND
@@ -100,17 +153,15 @@ final class RemoteBackupClient {
                 target.delete();
                 throw new IOException("Downloaded backup archive is empty");
             }
-            long modifiedAt = connection.getLastModified();
-            SystemBackupStateStore.setServerState(app, true, true,
-                    modifiedAt > 0L ? modifiedAt : System.currentTimeMillis(), target.length());
+            if (latest) {
+                long modifiedAt = connection.getLastModified();
+                SystemBackupStateStore.setServerState(app, true, true,
+                        modifiedAt > 0L ? modifiedAt : System.currentTimeMillis());
+            }
             return target;
         } finally {
             connection.disconnect();
         }
-    }
-
-    private static HttpURLConnection open(Context context, String method) throws Exception {
-        return open(context, method, "/backup", "application/gzip, application/json");
     }
 
     static HttpURLConnection open(Context context, String method, String endpointPath,
