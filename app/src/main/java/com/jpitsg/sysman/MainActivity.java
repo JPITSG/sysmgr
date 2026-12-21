@@ -395,6 +395,7 @@ public final class MainActivity extends Activity {
     private TextView syncLastValue;
     private TextView syncEventsValue;
     private TextView syncContactsValue;
+    private TextView syncWaitingValue;
     private TextView syncUnusableValue;
     private TextView syncCheckValue;
     private LinearLayout syncHistorySection;
@@ -420,8 +421,11 @@ public final class MainActivity extends Activity {
     private String syncSignInAccount = "";
     /** Android won't ask for calendar and contacts access again. */
     private boolean syncAccessRefused;
+    private String renderedSyncQuestionsKey;
     private String renderedSyncAccountsKey;
     private String renderedSyncHistoryKey;
+    /** The question or button of a History entry that is open right now. */
+    private DavPromptDialog syncPromptDialog;
     /** History cards the user opened; they stay open when the list redraws. */
     private final Set<String> expandedSyncHistoryIds = new HashSet<>();
 
@@ -2092,7 +2096,7 @@ public final class MainActivity extends Activity {
         syncPill = frame.pill;
 
         syncEnabledSwitch = addMasterToggle(frame, R.drawable.ic_calendar,
-                "Sync calendar & contacts", "From your server to this phone, in the background");
+                "Sync calendar & contacts", "Both ways, in the background");
 
         syncStatusCard = newColumn();
         syncStatusCard.setBackground(roundedFill(COLOR_SURFACE, SECTION_CORNER, 1, COLOR_BORDER));
@@ -2113,10 +2117,9 @@ public final class MainActivity extends Activity {
         syncAccountList = addPlainColumn(frame.content);
         buildSyncSignIn(frame.content);
 
-        syncDavx5Note = historyText("DAVx⁵ is installed on this phone. Leave it as it is for now: this version only "
-                + "receives, so your own changes still reach the server through DAVx⁵. You'll see events and "
-                + "contacts twice until then. Hide one set in your calendar app, and don't delete the doubles.",
-                12, COLOR_TEXT_FAINT, false);
+        syncDavx5Note = historyText("DAVx⁵ is installed on this phone. Once the first sync here is done, remove its "
+                + "account there, or you'll see everything twice. Don't delete the doubles by hand: that would "
+                + "delete them on the server, too.", 12, COLOR_TEXT_FAINT, false);
         syncDavx5Note.setLineSpacing(0, 1.25f);
         syncDavx5Note.setPadding(dp(4), dp(14), dp(4), 0);
         frame.content.addView(syncDavx5Note, matchWrapParams());
@@ -2149,6 +2152,7 @@ public final class MainActivity extends Activity {
         syncLastValue = addInfoRow(stats, "Last sync", "Never", COLOR_TEXT_DIM);
         syncEventsValue = addInfoRow(stats, "Events on this phone", "0", COLOR_TEXT_DIM);
         syncContactsValue = addInfoRow(stats, "Contacts on this phone", "0", COLOR_TEXT_DIM);
+        syncWaitingValue = addInfoRow(stats, "Waiting to send", "0", COLOR_TEXT_DIM);
         syncUnusableValue = addInfoRow(stats, "Skipped, can't be read", "0", COLOR_TEXT_DIM);
         syncCheckValue = addInfoRow(stats, "Self-check", "Not yet", COLOR_TEXT_DIM);
 
@@ -2360,8 +2364,12 @@ public final class MainActivity extends Activity {
         } else if (syncLastMillis == 0L) {
             text = "Waiting for the first sync.";
             color = COLOR_TEXT_FAINT;
+        } else if (!DavQuestions.open(this).isEmpty()) {
+            text = "Everything else is up to date.";
+        } else if (syncOverview.waiting > 0) {
+            text = unsentChanges(syncOverview.waiting) + " about to be sent.";
         } else {
-            text = DavQuestions.open(this).isEmpty() ? "Everything is up to date." : "Everything else is up to date.";
+            text = "Everything is up to date.";
         }
         syncStatusText.setText(text);
         setDotColor(syncStatusDot, color);
@@ -2529,38 +2537,111 @@ public final class MainActivity extends Activity {
     // ---- Questions ----
 
     private void renderSyncQuestions() {
+        List<DavQuestions.Question> questions = DavQuestions.open(this);
+        StringBuilder key = new StringBuilder("questions");
+        for (DavQuestions.Question question : questions) {
+            key.append('|').append(question.id).append(question.version);
+        }
+        if (key.toString().equals(renderedSyncQuestionsKey)) {
+            // Built anew while a sync reports its progress, a button would miss the tap on it.
+            return;
+        }
+        renderedSyncQuestionsKey = key.toString();
         syncQuestionList.removeAllViews();
-        for (final DavQuestions.Question question : DavQuestions.open(this)) {
+        for (final DavQuestions.Question question : questions) {
             LinearLayout card = section(syncQuestionList, null);
-            card.addView(historyText(question.what() + " are gone from the server", 15, COLOR_TEXT, true));
-            TextView text = historyText("They were in " + question.placeName + ". This phone has kept them, because "
-                    + "that many at once could also be a mistake.", 13, COLOR_TEXT_DIM, false);
+            card.addView(historyText(DavNotifications.title(question), 15, COLOR_TEXT, true));
+            TextView text = historyText(syncQuestionHint(question), 13, COLOR_TEXT_DIM, false);
             text.setLineSpacing(0, 1.2f);
             card.addView(text, topMarginParams(5));
-            addStackedButton(card, tonalButton("Choose What Happens", new View.OnClickListener() {
+            addStackedButton(card, tonalButton(question.type.equals(DavQuestions.CLASH) ? "Choose a Version"
+                    : "Choose What Happens", new View.OnClickListener() {
                 @Override
                 public void onClick(View view) {
-                    askSyncQuestion(question);
+                    askSyncQuestion(question, new HashSet<String>());
                 }
             }));
         }
     }
 
-    /** Asks one question, and then the next, until none is left or the user wants to decide later. */
-    private void askSyncQuestion(final DavQuestions.Question question) {
-        OpenVpnConfirmDialog.show(this, "Remove " + question.what() + " from this phone?",
-                "The server no longer lists them in " + question.placeName + ". What is removed stays under History "
-                        + "for 30 days.", "Decide Later", "Remove", true, new OpenVpnConfirmDialog.Listener() {
+    /** What is the case while a question waits. */
+    private static String syncQuestionHint(DavQuestions.Question question) {
+        boolean one = question.files.size() == 1;
+        switch (question.type) {
+            case DavQuestions.GONE:
+                return "They were in " + question.placeName + ". This phone has kept them, because that many at once "
+                        + "could also be a mistake.";
+            case DavQuestions.DELETED_HERE:
+                return "You deleted " + (one ? "it" : "them") + " on this phone, in " + question.placeName + ". "
+                        + (one ? "It is" : "They are") + " still on the server.";
+            case DavQuestions.DELETED_THERE:
+                return "You had changed it on this phone, in " + question.placeName + ". It has guests, so it only "
+                        + "comes back if you want it to.";
+            default:
+                return "On this phone and on the server, in " + question.placeName + ". For now you see the "
+                        + "server's version; yours is kept.";
+        }
+    }
+
+    /** Asks a question, and then the others, until none is left or the user wants to decide later. */
+    private void askSyncQuestion(DavQuestions.Question question, final Set<String> asked) {
+        asked.add(question.id);
+        DavManager.prepare(this, question, new DavManager.Done<DavPrompts.Prompt>() {
+            @Override
+            public void onDone(DavPrompts.Prompt prompt) {
+                if (prompt == null) {
+                    askNextSyncQuestion(asked);
+                } else {
+                    showSyncPrompt(prompt, "Decide Later", new Runnable() {
+                        @Override
+                        public void run() {
+                            askNextSyncQuestion(asked);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void askNextSyncQuestion(Set<String> asked) {
+        for (DavQuestions.Question question : DavQuestions.open(this)) {
+            if (!asked.contains(question.id)) {
+                askSyncQuestion(question, asked);
+                return;
+            }
+        }
+    }
+
+    /** @param next what to do when the choice has been carried out, or null */
+    private void showSyncPrompt(DavPrompts.Prompt prompt, String laterLabel, final Runnable next) {
+        refreshSyncPanel();
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (syncPromptDialog != null) {
+            syncPromptDialog.dismiss();
+        }
+        syncPromptDialog = new DavPromptDialog(this, prompt, laterLabel, new DavPromptDialog.Listener() {
+            @Override
+            public void onChoice(DavPrompts.Choice choice) {
+                DavManager.choose(MainActivity.this, choice, new DavManager.Done<String>() {
                     @Override
-                    public void onConfirm() {
-                        DavManager.answer(MainActivity.this, question);
+                    public void onDone(String problem) {
                         refreshSyncPanel();
-                        List<DavQuestions.Question> next = DavQuestions.open(MainActivity.this);
-                        if (!next.isEmpty()) {
-                            askSyncQuestion(next.get(0));
+                        loadSyncOverview();
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        if (!problem.isEmpty()) {
+                            OpenVpnConfirmDialog.info(MainActivity.this, "Not done", problem);
+                        } else if (next != null) {
+                            next.run();
                         }
                     }
                 });
+            }
+        });
+        syncPromptDialog.show();
     }
 
     /** Opens the page, and the first question if there is one, for a notification that was tapped. */
@@ -2572,9 +2653,8 @@ public final class MainActivity extends Activity {
         intent.removeExtra(EXTRA_OPEN_SYNC);
         setIntent(intent);
         openPage("sync", false);
-        List<DavQuestions.Question> questions = DavQuestions.open(this);
-        if (DavNotifications.OPEN_QUESTIONS.equals(open) && !questions.isEmpty()) {
-            askSyncQuestion(questions.get(0));
+        if (DavNotifications.OPEN_QUESTIONS.equals(open)) {
+            askNextSyncQuestion(new HashSet<String>());
         }
     }
 
@@ -2676,13 +2756,54 @@ public final class MainActivity extends Activity {
         sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton button, boolean checked) {
-                DavManager.setPlaceEnabled(MainActivity.this, account.id, place.uri, checked);
-                if (checked && DavManager.missingAccess(MainActivity.this).length > 0) {
+                if (!checked) {
+                    switchOffSyncPlace(account, place);
+                    return;
+                }
+                DavManager.setPlaceEnabled(MainActivity.this, account.id, place.uri, true);
+                if (DavManager.missingAccess(MainActivity.this).length > 0) {
                     requestSyncAccess();
                 }
                 refreshSyncPanel();
             }
         });
+    }
+
+    /** Asks first when there are changes on this phone that nobody else has. */
+    private void switchOffSyncPlace(final DavAccounts.Account account, final DavAccounts.Place place) {
+        DavManager.countUnsent(this, account.id, place.uri, new DavManager.Done<Integer>() {
+            @Override
+            public void onDone(Integer unsent) {
+                if (unsent == 0 || isFinishing() || isDestroyed()) {
+                    if (unsent == 0) {
+                        DavManager.setPlaceEnabled(MainActivity.this, account.id, place.uri, false);
+                    }
+                    refreshSyncPanel();
+                    return;
+                }
+                // It stays on until that is decided.
+                renderedSyncAccountsKey = null;
+                refreshSyncPanel();
+                OpenVpnConfirmDialog.show(MainActivity.this, "Switch off “" + place.name + "”?",
+                        unsentChanges(unsent) + " not on the server yet. Switching off removes "
+                                + (place.isCalendar() ? "this calendar" : "this address book")
+                                + " from this phone, and "
+                                + (unsent == 1 ? "that change" : "those changes") + " with it.",
+                        "Switch Off", true, new OpenVpnConfirmDialog.Listener() {
+                            @Override
+                            public void onConfirm() {
+                                DavManager.setPlaceEnabled(MainActivity.this, account.id, place.uri, false);
+                                refreshSyncPanel();
+                            }
+                        });
+            }
+        });
+    }
+
+    /** "1 change made on this phone is" or "3 changes made on this phone are". */
+    private static String unsentChanges(int count) {
+        return count == 1 ? "1 change made on this phone is"
+                : String.format(Locale.US, "%,d changes made on this phone are", count);
     }
 
     private String syncPlaceHint(DavAccounts.Place place) {
@@ -2692,6 +2813,9 @@ public final class MainActivity extends Activity {
         List<String> parts = new ArrayList<>();
         if (place.shared) {
             parts.add(place.ownerName.isEmpty() ? "Shared with you" : "Shared by " + place.ownerName);
+        }
+        if (place.readOnly) {
+            parts.add("read only");
         }
         Integer count = syncOverview.counts.get(place.uri);
         if (place.enabled && count != null) {
@@ -2706,10 +2830,22 @@ public final class MainActivity extends Activity {
     }
 
     private void confirmSyncRemoval(final DavAccounts.Account account) {
+        DavManager.countUnsent(this, account.id, null, new DavManager.Done<Integer>() {
+            @Override
+            public void onDone(Integer unsent) {
+                if (!isFinishing() && !isDestroyed()) {
+                    confirmSyncRemoval(account, unsent);
+                }
+            }
+        });
+    }
+
+    private void confirmSyncRemoval(final DavAccounts.Account account, int unsent) {
         OpenVpnConfirmDialog.show(this, "Remove this account?",
                 "Its calendars and contacts disappear from this phone" + (account.appPassword
                         ? ", and the password this phone uses is revoked" : "")
-                        + ". Nothing is deleted on " + account.host + ".",
+                        + ". Nothing is deleted on " + account.host + "." + (unsent == 0 ? "" : "\n\n"
+                        + unsentChanges(unsent) + " not on the server yet and would be lost."),
                 "Remove", true, new OpenVpnConfirmDialog.Listener() {
                     @Override
                     public void onConfirm() {
@@ -2742,9 +2878,29 @@ public final class MainActivity extends Activity {
         addStackedButton(card, neutralButton("Remove from Phone", R.drawable.ic_trash, new View.OnClickListener() {
             @Override
             public void onClick(View view) {
-                DavManager.removeLeftover(MainActivity.this, leftover);
+                removeSyncLeftover(leftover);
             }
         }));
+    }
+
+    private void removeSyncLeftover(final Account leftover) {
+        DavManager.hasUnsent(this, leftover, new DavManager.Done<Boolean>() {
+            @Override
+            public void onDone(Boolean unsent) {
+                if (!unsent) {
+                    DavManager.removeLeftover(MainActivity.this, leftover);
+                } else if (!isFinishing() && !isDestroyed()) {
+                    OpenVpnConfirmDialog.show(MainActivity.this, "Remove it all the same?",
+                            "It holds changes made on this phone that were never sent to a server. They would be lost.",
+                            "Remove", true, new OpenVpnConfirmDialog.Listener() {
+                                @Override
+                                public void onConfirm() {
+                                    DavManager.removeLeftover(MainActivity.this, leftover);
+                                }
+                            });
+                }
+            }
+        });
     }
 
     // ---- Numbers and history ----
@@ -2784,6 +2940,9 @@ public final class MainActivity extends Activity {
                 : new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date(syncLastMillis)));
         syncEventsValue.setText(String.format(Locale.US, "%,d", syncOverview.events));
         syncContactsValue.setText(String.format(Locale.US, "%,d", syncOverview.contacts));
+        syncWaitingValue.setText(String.format(Locale.US, "%,d", syncOverview.waiting)
+                + (syncOverview.stuck == 0 ? ""
+                : String.format(Locale.US, " · %,d can't be sent", syncOverview.stuck)));
         syncUnusableValue.setText(String.format(Locale.US, "%,d", syncOverview.unusable));
         final List<DavManager.Problem> problems = syncOverview.problems;
         syncCheckValue.setText(!problems.isEmpty() ? problems.size() + (problems.size() == 1 ? " item" : " items")
@@ -2800,8 +2959,8 @@ public final class MainActivity extends Activity {
     }
 
     private void showSyncCheck(List<DavManager.Problem> problems) {
-        StringBuilder text = new StringBuilder("For everything on your server, this app works out what it would write "
-                + "back after an edit, without sending anything, and looks for details that would get lost.\n\n");
+        StringBuilder text = new StringBuilder("For everything it receives, this app works out what it would write "
+                + "back after an edit and looks for details that would get lost. Nothing is sent for that.\n\n");
         if (problems.isEmpty()) {
             text.append(syncOverview.checked ? "Nothing would get lost." : "Nothing has been checked yet.");
         }
@@ -2833,7 +2992,8 @@ public final class MainActivity extends Activity {
 
         StringBuilder key = new StringBuilder().append(syncHistoryPage).append('@').append(count);
         for (DavHistoryStore.Entry entry : all.subList(start, end)) {
-            key.append('|').append(entry.id);
+            key.append('|').append(entry.id).append(entry.action).append(entry.outcome).append(entry.newFile)
+                    .append(DavPrompts.possible(syncOverview.accounts, entry));
         }
         if (!force && key.toString().equals(renderedSyncHistoryKey)) {
             return;
@@ -2863,7 +3023,7 @@ public final class MainActivity extends Activity {
         time.setSingleLine(true);
         meta.addView(time, inRow(meta, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0f));
         final ImageView chevron = Ui.icon(this, R.drawable.ic_chevron_right, 16, COLOR_TEXT_FAINT);
-        final boolean expandable = !entry.copy.isEmpty();
+        final boolean expandable = entry.copy;
         chevron.setVisibility(expandable ? View.VISIBLE : View.GONE);
         LinearLayout.LayoutParams chevronLp = new LinearLayout.LayoutParams(dp(16), dp(16));
         chevronLp.leftMargin = dp(4);
@@ -2873,7 +3033,11 @@ public final class MainActivity extends Activity {
         final TextView body = historyText("", 13, COLOR_TEXT_DIM, false);
         body.setLineSpacing(0, 1.2f);
         item.addView(body, topMarginParams(5));
-        showSyncHistoryText(entry, body, chevron);
+        final Button button = syncHistoryButton(entry);
+        if (button != null) {
+            addStackedButton(item, button);
+        }
+        showSyncHistoryText(entry, body, chevron, button);
 
         setSwipeToClear(item, new Runnable() {
             @Override
@@ -2883,7 +3047,7 @@ public final class MainActivity extends Activity {
                 DavManager.onWorker(MainActivity.this, "Clearing a History entry", new Runnable() {
                     @Override
                     public void run() {
-                        DavHistoryStore.removeById(MainActivity.this, entry.id);
+                        DavHistoryStore.remove(MainActivity.this, entry.id);
                     }
                 });
             }
@@ -2893,7 +3057,7 @@ public final class MainActivity extends Activity {
                 if (!expandedSyncHistoryIds.remove(entry.id)) {
                     expandedSyncHistoryIds.add(entry.id);
                 }
-                showSyncHistoryText(entry, body, chevron);
+                showSyncHistoryText(entry, body, chevron, button);
             }
         }, null, null);
 
@@ -2904,18 +3068,55 @@ public final class MainActivity extends Activity {
         syncHistoryList.addView(item, itemLp);
     }
 
-    private void showSyncHistoryText(DavHistoryStore.Entry entry, TextView body, ImageView chevron) {
-        boolean expanded = expandedSyncHistoryIds.contains(entry.id);
-        String text = entry.detail;
-        if (expanded) {
-            String copy = DavCopy.describe(this, entry.copy);
-            text += (copy.isEmpty() ? "" : "\n\n" + copy) + "\n\nThis copy is kept here until "
-                    + new SimpleDateFormat("d MMMM", Locale.US)
-                    .format(new Date(entry.timestampMillis + DavHistoryStore.KEEP_MILLIS)) + ".";
+    /** What can be done with an entry, or null. */
+    private Button syncHistoryButton(final DavHistoryStore.Entry entry) {
+        if (entry.action.isEmpty() || !entry.newFile.isEmpty()
+                || !DavPrompts.possible(syncOverview.accounts, entry)) {
+            return null;
         }
+        return tonalButton(entry.action.equals(DavHistoryStore.RESTORE) ? "Restore"
+                : entry.action.equals(DavHistoryStore.USE_MINE) ? "Use Mine" : "Undo", new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                DavManager.prepare(MainActivity.this, entry, new DavManager.Done<DavPrompts.Prompt>() {
+                    @Override
+                    public void onDone(DavPrompts.Prompt prompt) {
+                        if (prompt == null) {
+                            // Done in the meantime, which the entry says by now.
+                            loadSyncOverview();
+                        } else {
+                            showSyncPrompt(prompt, "Cancel", null);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void showSyncHistoryText(final DavHistoryStore.Entry entry, final TextView body, ImageView chevron,
+                                     Button button) {
+        final boolean expanded = expandedSyncHistoryIds.contains(entry.id);
+        final String text = entry.text() + (entry.newFile.isEmpty() ? "" : ". It is being brought back");
         body.setText(text);
         chevron.setRotation(expanded ? -90f : 90f);
         chevron.setContentDescription(expanded ? "Show less" : "Show more");
+        if (button != null) {
+            // Taking back one's own change is for those who look closer. The others are what one came for.
+            button.setVisibility(expanded || !entry.action.equals(DavHistoryStore.UNDO) ? View.VISIBLE : View.GONE);
+        }
+        if (!expanded) {
+            return;
+        }
+        DavManager.describe(this, entry, new DavManager.Done<String>() {
+            @Override
+            public void onDone(String copy) {
+                if (expandedSyncHistoryIds.contains(entry.id)) {
+                    body.setText(text + (copy.isEmpty() ? "" : "\n\n" + copy) + "\n\nThis copy is kept here until "
+                            + new SimpleDateFormat("d MMMM", Locale.US)
+                            .format(new Date(entry.timestampMillis + DavHistoryStore.KEEP_MILLIS)) + ".");
+                }
+            }
+        });
     }
 
     private void turnSyncHistoryPage(int by) {
@@ -2934,16 +3135,17 @@ public final class MainActivity extends Activity {
     private void askToClearSyncHistory() {
         int copies = 0;
         for (DavHistoryStore.Entry entry : syncOverview.history) {
-            copies += entry.copy.isEmpty() ? 0 : 1;
+            copies += entry.copy ? 1 : 0;
         }
         if (copies == 0) {
             clearSyncHistory();
             return;
         }
         OpenVpnConfirmDialog.show(this, "Clear History?", String.format(Locale.US, copies == 1
-                        ? "It holds %,d saved copy of an event or contact as it was before a change. It is deleted for good."
+                        ? "It holds %,d saved copy of an event or contact as it was before a change. It is deleted for "
+                                + "good, and can't be restored after that."
                         : "It holds %,d saved copies of events and contacts as they were before a change. They are "
-                                + "deleted for good.", copies),
+                                + "deleted for good, and nothing can be restored from here after that.", copies),
                 "Clear", true, new OpenVpnConfirmDialog.Listener() {
                     @Override
                     public void onConfirm() {
@@ -9036,8 +9238,23 @@ public final class MainActivity extends Activity {
         if (!canUseRemoteBackup(true)) {
             return;
         }
+        DavManager.countUnsent(this, null, null, new DavManager.Done<Integer>() {
+            @Override
+            public void onDone(Integer unsent) {
+                if (!isFinishing() && !isDestroyed()) {
+                    confirmSystemRestore(unsent);
+                }
+            }
+        });
+    }
+
+    /** @param unsent changes to events and contacts that the restored settings may know nothing about */
+    private void confirmSystemRestore(int unsent) {
         OpenVpnConfirmDialog.show(this, "Restore backup?",
-                "This replaces all System Manager settings, credentials, history, logs, and VPN files with the Remote Link backup.",
+                "This replaces all System Manager settings, credentials, history, logs, and VPN files with the "
+                        + "Remote Link backup."
+                        + (unsent == 0 ? "" : "\n\n" + unsentChanges(unsent) + " not on your calendar and contacts "
+                        + "server yet. Sync them first, or they may never get there."),
                 "Restore", true, new OpenVpnConfirmDialog.Listener() {
                     @Override
                     public void onConfirm() {

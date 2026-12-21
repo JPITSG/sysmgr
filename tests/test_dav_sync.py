@@ -11,8 +11,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "app/src/main/java/com/jpitsg/sysman"
-PLAIN = ["CalendarAddress", "ContactMapper", "ContentLines", "CssColors", "DavClient", "DavException", "DavHttp",
-         "DavSyncEngine", "DavUrl", "DavXml", "EventMapper", "Fingerprint", "TimeZones"]
+PLAIN = ["CalendarAddress", "ContactMapper", "ContactWriter", "ContentLines", "CssColors", "DavClient", "DavException",
+         "DavFormat", "DavHttp", "DavNote", "DavSyncEngine", "DavText", "DavUrl", "DavXml", "EventMapper",
+         "EventWriter", "Fingerprint", "TimeZones"]
 PLATFORM = Path(os.environ.get("ANDROID_HOME", "/opt/android-sdk")) / "platforms" \
     / os.environ.get("PLATFORM", "android-36") / "android.jar"
 

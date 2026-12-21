@@ -61,11 +61,16 @@ abstract class FittedDialog extends Dialog {
         super.onStop();
     }
 
-    /** Sizes every open dialog from the screen as it is now. */
+    /**
+     * Sizes every open dialog from the screen as it is now. A dialog whose activity was recreated, as
+     * when the theme changes, was taken off the screen without being stopped: its window can't be
+     * sized any more.
+     */
     static void refitOpen() {
         for (Iterator<WeakReference<FittedDialog>> it = OPEN.iterator(); it.hasNext(); ) {
             FittedDialog dialog = it.next().get();
-            if (dialog == null) {
+            Window window = dialog == null ? null : dialog.getWindow();
+            if (window == null || !window.getDecorView().isAttachedToWindow()) {
                 it.remove();
             } else {
                 dialog.fit();

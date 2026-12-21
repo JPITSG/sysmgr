@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    What can be entered for a contact in one of these address books. Contacts apps read this; without
+    it, they only show the contacts and don't let anybody change them. It lists what ContactMapper can
+    bring to the server and back.
+-->
+<ContactsAccountType>
+    <EditSchema>
+        <DataKind kind="name" maxOccurs="1" supportsDisplayName="true" supportsPrefix="true"
+            supportsMiddleName="true" supportsSuffix="true" supportsPhoneticFamilyName="true"
+            supportsPhoneticMiddleName="true" supportsPhoneticGivenName="true" />
+        <DataKind kind="photo" maxOccurs="1" />
+        <DataKind kind="phone">
+            <Type type="mobile" />
+            <Type type="home" />
+            <Type type="work" />
+            <Type type="main" />
+            <Type type="work_mobile" />
+            <Type type="fax_work" />
+            <Type type="fax_home" />
+            <Type type="other_fax" />
+            <Type type="pager" />
+            <Type type="work_pager" />
+            <Type type="car" />
+            <Type type="isdn" />
+            <Type type="tty_tdd" />
+            <Type type="other" />
+            <Type type="custom" />
+        </DataKind>
+        <DataKind kind="email">
+            <Type type="home" />
+            <Type type="work" />
+            <Type type="mobile" />
+            <Type type="other" />
+            <Type type="custom" />
+        </DataKind>
+        <DataKind kind="nickname" maxOccurs="1" />
+        <DataKind kind="im">
+            <Type type="jabber" />
+            <Type type="skype" />
+            <Type type="google_talk" />
+            <Type type="aim" />
+            <Type type="msn" />
+            <Type type="yahoo" />
+            <Type type="icq" />
+            <Type type="qq" />
+            <Type type="custom" />
+        </DataKind>
+        <DataKind kind="postal" needsStructured="true">
+            <Type type="home" />
+            <Type type="work" />
+            <Type type="other" />
+            <Type type="custom" />
+        </DataKind>
+        <DataKind kind="organization" maxOccurs="1" />
+        <DataKind kind="website" />
+        <DataKind kind="note" maxOccurs="1" />
+        <DataKind kind="group_membership" maxOccurs="1" />
+        <DataKind kind="event" dateWithTime="false">
+            <Type type="birthday" maxOccurs="1" yearOptional="true" />
+            <Type type="anniversary" yearOptional="true" />
+            <Type type="other" yearOptional="true" />
+            <Type type="custom" yearOptional="true" />
+        </DataKind>
+        <DataKind kind="relationship">
+            <Type type="spouse" />
+            <Type type="partner" />
+            <Type type="child" />
+            <Type type="parent" />
+            <Type type="mother" />
+            <Type type="father" />
+            <Type type="brother" />
+            <Type type="sister" />
+            <Type type="relative" />
+            <Type type="friend" />
+            <Type type="manager" />
+            <Type type="assistant" />
+            <Type type="domestic_partner" />
+            <Type type="referred_by" />
+            <Type type="custom" />
+        </DataKind>
+    </EditSchema>
+</ContactsAccountType>

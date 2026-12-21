@@ -15,6 +15,7 @@ import android.provider.ContactsContract.CommonDataKinds.Website;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -24,20 +25,20 @@ import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * Translates between a contact as the server stores it (vCard 3.0 or 4.0) and the rows Android's
- * contacts keep. Works like {@link EventMapper}: only what differs is ever replaced, and in this
- * version the way back only serves the self-check.
+ * Translates a contact as the server stores it (vCard 3.0 or 4.0) into the rows Android's contacts
+ * keep, and tells which details differ between two states of it. Works like {@link EventMapper}; the
+ * way back is in {@link ContactWriter}.
  */
-final class ContactMapper {
+final class ContactMapper implements DavFormat<ContactMapper.Contact> {
     /** Raised whenever the translation changes, so that every contact is fetched and written again. */
-    static final int VERSION = 1;
+    static final int VERSION = 2;
 
     static final String NAME = "name";
     static final String PHOTO = "photo";
     static final String LABELS = "labels";
 
     /** The kinds of details, each with the columns that make it up. The last two columns are type and label. */
-    private static final String[][] KINDS = {
+    static final String[][] KINDS = {
             {Nickname.CONTENT_ITEM_TYPE, "nickname", Nickname.NAME},
             {Organization.CONTENT_ITEM_TYPE, "company", Organization.COMPANY, Organization.DEPARTMENT, Organization.TITLE},
             {Phone.CONTENT_ITEM_TYPE, "phones", Phone.NUMBER, Phone.TYPE, Phone.LABEL},
@@ -50,23 +51,19 @@ final class ContactMapper {
             {Event.CONTENT_ITEM_TYPE, "dates", Event.START_DATE, Event.TYPE, Event.LABEL},
             {Relation.CONTENT_ITEM_TYPE, "relations", Relation.NAME, Relation.TYPE, Relation.LABEL},
             {Note.CONTENT_ITEM_TYPE, "notes", Note.NOTE}};
-    private static final String[] NAME_COLUMNS = {StructuredName.FAMILY_NAME, StructuredName.GIVEN_NAME,
+    static final String[] NAME_COLUMNS = {StructuredName.FAMILY_NAME, StructuredName.GIVEN_NAME,
             StructuredName.MIDDLE_NAME, StructuredName.PREFIX, StructuredName.SUFFIX};
-    private static final String[] PHONETIC_COLUMNS = {StructuredName.PHONETIC_FAMILY_NAME,
+    static final String[] PHONETIC_COLUMNS = {StructuredName.PHONETIC_FAMILY_NAME,
             StructuredName.PHONETIC_GIVEN_NAME, StructuredName.PHONETIC_MIDDLE_NAME};
-    private static final String[] PHONETIC_LINES = {"X-PHONETIC-LAST-NAME", "X-PHONETIC-FIRST-NAME",
+    static final String[] PHONETIC_LINES = {"X-PHONETIC-LAST-NAME", "X-PHONETIC-FIRST-NAME",
             "X-PHONETIC-MIDDLE-NAME"};
-    private static final String[] ADDRESS_COLUMNS = {StructuredPostal.POBOX, StructuredPostal.NEIGHBORHOOD,
+    static final String[] ADDRESS_COLUMNS = {StructuredPostal.POBOX, StructuredPostal.NEIGHBORHOOD,
             StructuredPostal.STREET, StructuredPostal.CITY, StructuredPostal.REGION, StructuredPostal.POSTCODE,
             StructuredPostal.COUNTRY};
-    private static final List<String> MAPPED_LINES = Arrays.asList("N", "FN", "X-PHONETIC-LAST-NAME",
-            "X-PHONETIC-FIRST-NAME", "X-PHONETIC-MIDDLE-NAME", "NICKNAME", "ORG", "TITLE", "TEL", "EMAIL", "ADR",
-            "URL", "IMPP", "BDAY", "ANNIVERSARY", "X-ANNIVERSARY", "X-ABDATE", "RELATED", "X-ABRELATEDNAMES",
-            "NOTE", "CATEGORIES");
 
-    private static final String[] RELATIONS = {"", "assistant", "brother", "child", "domestic partner", "father",
+    static final String[] RELATIONS = {"", "assistant", "brother", "child", "domestic partner", "father",
             "friend", "manager", "mother", "parent", "partner", "referred by", "relative", "sister", "spouse"};
-    private static final String[] CHAT_SCHEMES = {"aim", "msnim", "ymsgr", "skype", "qq", "gtalk", "icq", "xmpp"};
+    static final String[] CHAT_SCHEMES = {"aim", "msnim", "ymsgr", "skype", "qq", "gtalk", "icq", "xmpp"};
     private static final String[] CHAT_NAMES = {"aim", "msn", "yahoo", "skype", "qq", "google talk", "icq", "jabber"};
 
     /** One detail of a contact: a phone number, an address, a note. */
@@ -98,7 +95,10 @@ final class ContactMapper {
         final List<Row> rows = new ArrayList<>();
         final Set<String> labels = new LinkedHashSet<>();
         byte[] photo;
-        /** Tells one photo from another on the phone, where the original bytes aren't kept. */
+        /**
+         * Tells one photo from another on the phone, where the original bytes aren't kept. "" for a
+         * contact that comes from the server.
+         */
         String photoKey = "";
 
         Row name() {
@@ -122,7 +122,7 @@ final class ContactMapper {
     }
 
     /** A detail together with the line it came from; the second line is a company's job title. */
-    private static final class Entry {
+    static final class Entry {
         final Row row;
         final ContentLines.Line line;
         final ContentLines.Line title;
@@ -132,9 +132,6 @@ final class ContactMapper {
             this.line = line;
             this.title = title;
         }
-    }
-
-    private ContactMapper() {
     }
 
     /** The columns to read and write for one kind of detail. */
@@ -153,6 +150,11 @@ final class ContactMapper {
         return null;
     }
 
+    @Override
+    public int version() {
+        return VERSION;
+    }
+
     // ------------------------------------------------------------
     //  From the server to the phone
     // ------------------------------------------------------------
@@ -167,6 +169,11 @@ final class ContactMapper {
         ContentLines.Line apple = document.root.line("X-ADDRESSBOOKSERVER-KIND");
         return kind != null && kind.value().trim().equalsIgnoreCase("group")
                 || apple != null && apple.value().trim().equalsIgnoreCase("group");
+    }
+
+    @Override
+    public Contact toPhone(String text) throws ContentLines.DamagedException {
+        return toPhone(parse(text));
     }
 
     static Contact toPhone(ContentLines.Document document) throws ContentLines.DamagedException {
@@ -186,7 +193,7 @@ final class ContactMapper {
         }
     }
 
-    private static String text(ContentLines.Line line) {
+    static String text(ContentLines.Line line) {
         if (line == null) {
             return "";
         }
@@ -241,10 +248,12 @@ final class ContactMapper {
         if (shown.isEmpty()) {
             shown = joined.toString();
         }
-        for (int i = 0; shown.isEmpty() && i < entries.size(); i++) {
-            // Someone without a name: better the company or an address than nothing at all.
-            String[] columns = columns(entries.get(i).row.mimeType);
-            shown = entries.get(i).row.string(columns[0]);
+        if (shown.isEmpty()) {
+            List<Row> rows = new ArrayList<>();
+            for (Entry entry : entries) {
+                rows.add(entry.row);
+            }
+            shown = insteadOfName(rows);
         }
         row.put(StructuredName.DISPLAY_NAME, shown);
         for (int i = 0; i < PHONETIC_LINES.length; i++) {
@@ -253,7 +262,20 @@ final class ContactMapper {
         return row;
     }
 
-    private static List<Entry> entries(ContentLines.Block card) {
+    /** Someone without a name: better the company or an address than nothing at all. */
+    static String insteadOfName(List<Row> rows) {
+        for (String[] kind : KINDS) {
+            for (Row row : rows) {
+                String text = ContentLines.clean(row.string(kind[2])).replace('\n', ' ').trim();
+                if (row.mimeType.equals(kind[0]) && !text.isEmpty()) {
+                    return text;
+                }
+            }
+        }
+        return "";
+    }
+
+    static List<Entry> entries(ContentLines.Block card) {
         List<Entry> out = new ArrayList<>();
         for (ContentLines.Line line : card.lines("NICKNAME")) {
             List<String> names = components(line, ", ");
@@ -264,17 +286,7 @@ final class ContactMapper {
         for (int i = 0; i < Math.max(companies.size(), titles.size()); i++) {
             ContentLines.Line company = i < companies.size() ? companies.get(i) : null;
             ContentLines.Line title = i < titles.size() ? titles.get(i) : null;
-            List<String> units = components(company, ", ");
-            StringBuilder department = new StringBuilder();
-            for (int k = 1; k < units.size(); k++) {
-                if (!units.get(k).isEmpty()) {
-                    department.append(department.length() == 0 ? "" : ", ").append(units.get(k));
-                }
-            }
-            Row row = new Row(Organization.CONTENT_ITEM_TYPE)
-                    .put(Organization.COMPANY, units.isEmpty() ? null : units.get(0))
-                    .put(Organization.DEPARTMENT, department.toString())
-                    .put(Organization.TITLE, text(title));
+            Row row = company(company, title);
             if (!row.string(Organization.COMPANY).isEmpty() || !row.string(Organization.DEPARTMENT).isEmpty()
                     || !row.string(Organization.TITLE).isEmpty()) {
                 out.add(new Entry(row, company, title));
@@ -310,22 +322,18 @@ final class ContactMapper {
             boolean birthday = line.name.equals("BDAY");
             boolean anniversary = line.name.equals("ANNIVERSARY") || line.name.equals("X-ANNIVERSARY");
             if (birthday || anniversary || line.name.equals("X-ABDATE")) {
-                String label = birthday || anniversary ? "" : label(card, line);
-                Row row = new Row(Event.CONTENT_ITEM_TYPE).put(Event.START_DATE, date(line));
-                boolean custom = !label.isEmpty() && !label.equalsIgnoreCase("anniversary")
-                        && !label.equalsIgnoreCase("other");
-                row.put(Event.TYPE, birthday ? Event.TYPE_BIRTHDAY
-                        : anniversary || label.equalsIgnoreCase("anniversary") ? Event.TYPE_ANNIVERSARY
-                        : custom ? Event.TYPE_CUSTOM : Event.TYPE_OTHER);
-                row.put(Event.LABEL, custom ? label : null);
-                add(out, row, line, date(line));
+                String date = date(text(line), line.param("X-APPLE-OMIT-YEAR"));
+                Row row = birthday ? new Row(Event.CONTENT_ITEM_TYPE).put(Event.TYPE, Event.TYPE_BIRTHDAY)
+                        : anniversary ? new Row(Event.CONTENT_ITEM_TYPE).put(Event.TYPE, Event.TYPE_ANNIVERSARY)
+                        : occasion(label(card, line));
+                add(out, row.put(Event.START_DATE, date), line, date);
             }
         }
         for (ContentLines.Line line : card.lines()) {
             boolean apple = line.name.equals("X-ABRELATEDNAMES");
             String name = text(line);
             if (apple || line.name.equals("RELATED") && !name.matches("(?i)[a-z][a-z0-9+.-]*:\\S+")) {
-                add(out, relation(line, apple ? label(card, line) : "", name), line, name);
+                add(out, relation(line.paramList("TYPE"), label(card, line), name), line, name);
             }
         }
         for (ContentLines.Line line : card.lines("NOTE")) {
@@ -334,19 +342,42 @@ final class ContactMapper {
         return out;
     }
 
+    static Row company(ContentLines.Line company, ContentLines.Line title) {
+        List<String> units = components(company, ", ");
+        StringBuilder department = new StringBuilder();
+        for (int i = 1; i < units.size(); i++) {
+            if (!units.get(i).isEmpty()) {
+                department.append(department.length() == 0 ? "" : ", ").append(units.get(i));
+            }
+        }
+        return new Row(Organization.CONTENT_ITEM_TYPE)
+                .put(Organization.COMPANY, units.isEmpty() ? null : units.get(0))
+                .put(Organization.DEPARTMENT, department.toString())
+                .put(Organization.TITLE, text(title));
+    }
+
     private static void add(List<Entry> out, Row row, ContentLines.Line line, String content) {
         if (!content.isEmpty()) {
             out.add(new Entry(row, line, null));
         }
     }
 
+    /** A date of which only the name is known. */
+    private static Row occasion(String label) {
+        boolean custom = !label.isEmpty() && !label.equalsIgnoreCase("anniversary")
+                && !label.equalsIgnoreCase("other");
+        return new Row(Event.CONTENT_ITEM_TYPE).put(Event.TYPE, label.equalsIgnoreCase("anniversary")
+                ? Event.TYPE_ANNIVERSARY : custom ? Event.TYPE_CUSTOM : Event.TYPE_OTHER)
+                .put(Event.LABEL, custom ? label : null);
+    }
+
     /** The name the user gave a detail, which Apple and others keep in a line beside it. */
-    private static String label(ContentLines.Block card, ContentLines.Line line) {
-        if (line.group.isEmpty()) {
+    static String label(ContentLines.Block card, ContentLines.Line line) {
+        if (line.group().isEmpty()) {
             return "";
         }
         for (ContentLines.Line label : card.lines("X-ABLABEL")) {
-            if (label.group.equalsIgnoreCase(line.group)) {
+            if (label.group().equalsIgnoreCase(line.group())) {
                 String text = text(label);
                 return text.startsWith("_$!<") && text.endsWith(">!$_") ? text.substring(4, text.length() - 4) : text;
             }
@@ -355,7 +386,7 @@ final class ContactMapper {
     }
 
     /** Words that qualify a detail without naming a place for it. */
-    private static final List<String> SIDE_WORDS = Arrays.asList("pref", "voice", "msg", "text", "video", "internet",
+    static final List<String> SIDE_WORDS = Arrays.asList("pref", "voice", "msg", "text", "video", "internet",
             "x400", "dom", "intl", "postal", "parcel", "bbs", "modem", "pcs", "other", "quoted-printable", "x-other",
             "sms");
 
@@ -365,8 +396,12 @@ final class ContactMapper {
         if (column != null) {
             row.put(column, value);
         }
-        List<String> words = line.paramList("TYPE");
-        String label = label(card, line);
+        return typed(row, line.paramList("TYPE"), label(card, line));
+    }
+
+    /** Gives a row the type that some words and a name of the user's own stand for. */
+    private static Row typed(Row row, List<String> words, String label) {
+        String mimeType = row.mimeType;
         if (!label.isEmpty()) {
             String known = label.toLowerCase(Locale.US);
             words = new ArrayList<>(words);
@@ -395,7 +430,7 @@ final class ContactMapper {
                 : mimeType.equals(Email.CONTENT_ITEM_TYPE) ? Email.TYPE_OTHER : StructuredPostal.TYPE_OTHER;
     }
 
-    private static int type(String mimeType, List<String> words) {
+    static int type(String mimeType, List<String> words) {
         boolean home = words.contains("home");
         boolean work = words.contains("work");
         if (mimeType.equals(Phone.CONTENT_ITEM_TYPE)) {
@@ -423,7 +458,7 @@ final class ContactMapper {
     }
 
     /** The words that stand for a type; empty for "other". */
-    private static String[] wordsOf(String mimeType, int type) {
+    static String[] wordsOf(String mimeType, int type) {
         String words = "";
         if (mimeType.equals(Phone.CONTENT_ITEM_TYPE)) {
             words = type == Phone.TYPE_HOME ? "home" : type == Phone.TYPE_WORK ? "work"
@@ -472,9 +507,9 @@ final class ContactMapper {
                 : !service.isEmpty() ? service : scheme.isEmpty() ? "Chat" : scheme);
     }
 
-    private static Row relation(ContentLines.Line line, String label, String name) {
+    private static Row relation(List<String> types, String label, String name) {
         Row row = new Row(Relation.CONTENT_ITEM_TYPE).put(Relation.NAME, name);
-        List<String> words = new ArrayList<>(line.paramList("TYPE"));
+        List<String> words = new ArrayList<>(types);
         if (!label.isEmpty()) {
             words.add(0, label.toLowerCase(Locale.US));
         }
@@ -495,8 +530,7 @@ final class ContactMapper {
     }
 
     /** "1985-04-12", "--04-12" without a year, or the text as it is when it is no such date. */
-    private static String date(ContentLines.Line line) {
-        String value = text(line);
+    private static String date(String value, String omittedYear) {
         int split = dateLength(value);
         if (split == 0) {
             return value;
@@ -507,11 +541,11 @@ final class ContactMapper {
         }
         String year = digits.substring(0, 4);
         String day = digits.substring(4, 6) + "-" + digits.substring(6);
-        return year.equals(line.param("X-APPLE-OMIT-YEAR")) ? "--" + day : year + "-" + day;
+        return year.equals(omittedYear) ? "--" + day : year + "-" + day;
     }
 
     /** How much of a value is the date itself; a time may follow. 0 when it isn't a date. */
-    private static int dateLength(String value) {
+    static int dateLength(String value) {
         for (String form : new String[]{"[0-9]{4}-[0-9]{2}-[0-9]{2}", "[0-9]{8}", "--[0-9]{2}-[0-9]{2}", "--[0-9]{4}"}) {
             java.util.regex.Matcher matcher = java.util.regex.Pattern.compile(form + "(T.*)?").matcher(value);
             if (matcher.matches()) {
@@ -534,162 +568,151 @@ final class ContactMapper {
         return out;
     }
 
-    /** The picture, when the card contains it. One that is only linked to is never fetched. */
     private static byte[] photo(ContentLines.Block card) {
         for (ContentLines.Line line : card.lines("PHOTO")) {
-            String value = line.value().trim();
-            String encoded;
-            if (value.regionMatches(true, 0, "data:", 0, 5)) {
-                int comma = value.indexOf(',');
-                encoded = comma > 0 && value.substring(0, comma).toLowerCase(Locale.US).contains("base64")
-                        ? value.substring(comma + 1) : "";
-            } else {
-                List<String> encoding = line.paramList("ENCODING");
-                encoded = encoding.contains("b") || encoding.contains("base64")
-                        || line.paramList("TYPE").contains("base64") ? value : "";
+            byte[] photo = photo(line);
+            if (photo != null) {
+                return photo;
             }
-            if (!encoded.isEmpty()) {
-                try {
-                    byte[] photo = Base64.getMimeDecoder().decode(encoded.replace("\\", ""));
-                    if (photo.length > 0) {
-                        return photo;
-                    }
-                } catch (IllegalArgumentException ignored) {
-                    // Damaged; the contact is shown without it.
-                }
+        }
+        return null;
+    }
+
+    /** The picture, when the line contains it. One that is only linked to is never fetched. */
+    static byte[] photo(ContentLines.Line line) {
+        String value = line.value().trim();
+        String encoded;
+        if (value.regionMatches(true, 0, "data:", 0, 5)) {
+            int comma = value.indexOf(',');
+            encoded = comma > 0 && value.substring(0, comma).toLowerCase(Locale.US).contains("base64")
+                    ? value.substring(comma + 1) : "";
+        } else {
+            List<String> encoding = line.paramList("ENCODING");
+            encoded = encoding.contains("b") || encoding.contains("base64")
+                    || line.paramList("TYPE").contains("base64") ? value : "";
+        }
+        if (!encoded.isEmpty()) {
+            try {
+                byte[] photo = Base64.getMimeDecoder().decode(encoded.replace("\\", ""));
+                return photo.length > 0 ? photo : null;
+            } catch (IllegalArgumentException ignored) {
+                // Damaged; the contact is shown without it.
             }
         }
         return null;
     }
 
     // ------------------------------------------------------------
-    //  From the phone back into the server's text
+    //  What the phone has, however it happens to store it
     // ------------------------------------------------------------
 
-    /** See {@link EventMapper#apply}. Photos are only compared, never rewritten. */
-    static void apply(ContentLines.Document document, Contact phone, boolean rewrite)
-            throws ContentLines.DamagedException {
-        ContentLines.Block card = document.root;
-        Contact before = toPhone(document);
-        List<Entry> entries = entries(card);
-        Row name = phone.name();
-        if (name != null) {
-            applyName(card, before.name(), name, rewrite);
+    /** Types Android has a word for and other programs don't. They travel as the user's own. */
+    private static final String[] PHONE_NAMES = {"", "", "", "", "", "", "", "", "Callback", "", "Company main",
+            "", "", "", "Radio", "Telex", "", "", "", "Assistant", "MMS"};
+    private static final String[] WEBSITE_NAMES = {"", "", "Blog", "Profile", "", "", "FTP"};
+
+    /**
+     * A detail in the form it would come back in from the server, or null when there is nothing in
+     * it. Contacts apps differ in what they leave behind: empty rows, spaces, types without a name.
+     */
+    static Row plain(Row row) {
+        String kind = row.mimeType;
+        Row out = new Row(kind);
+        boolean any = false;
+        for (String column : columns(kind)) {
+            Object value = row.values.get(column);
+            if (value instanceof String) {
+                value = ContentLines.clean((String) value).trim();
+            }
+            out.put(column, value);
         }
-        for (String[] kind : KINDS) {
-            List<Entry> old = new ArrayList<>();
-            for (Entry entry : entries) {
-                if (entry.row.mimeType.equals(kind[0])) {
-                    old.add(entry);
+        if (kind.equals(StructuredPostal.CONTENT_ITEM_TYPE)) {
+            for (String column : ADDRESS_COLUMNS) {
+                any |= !out.string(column).isEmpty();
+            }
+        } else if (kind.equals(Organization.CONTENT_ITEM_TYPE)) {
+            any = !(out.string(Organization.COMPANY) + out.string(Organization.DEPARTMENT)
+                    + out.string(Organization.TITLE)).isEmpty();
+        } else {
+            any = !out.string(columns(kind)[0]).isEmpty();
+        }
+        if (!any || kind.equals(Nickname.CONTENT_ITEM_TYPE) || kind.equals(Note.CONTENT_ITEM_TYPE)
+                || kind.equals(Organization.CONTENT_ITEM_TYPE)) {
+            return any ? out : null;
+        }
+        if (kind.equals(Im.CONTENT_ITEM_TYPE)) {
+            int protocol = row.values.get(Im.PROTOCOL) == null ? Im.PROTOCOL_CUSTOM : row.number(Im.PROTOCOL);
+            if (protocol < 0 || protocol >= CHAT_SCHEMES.length) {
+                String service = out.string(Im.CUSTOM_PROTOCOL);
+                for (int i = 0; i < CHAT_NAMES.length; i++) {
+                    protocol = service.equalsIgnoreCase(CHAT_NAMES[i]) ? i : protocol;
                 }
             }
-            List<Row> added = new ArrayList<>(phone.rows(kind[0]));
-            for (int i = old.size() - 1; i >= 0; i--) {
-                int same = indexOf(added, old.get(i).row);
-                if (same >= 0) {
-                    added.remove(same);
-                    Entry entry = old.remove(i);
-                    if (rewrite) {
-                        change(card, entry, entry.row, true);
-                    }
-                }
-            }
-            // What is left on both sides was edited, in the order it stands there.
-            while (!old.isEmpty() && !added.isEmpty()) {
-                change(card, old.remove(0), added.remove(0), false);
-            }
-            for (Entry entry : old) {
-                remove(card, entry);
-            }
-            for (Row row : added) {
-                create(card, row);
-            }
+            boolean known = protocol >= 0 && protocol < CHAT_SCHEMES.length;
+            return out.put(Im.PROTOCOL, known ? protocol : Im.PROTOCOL_CUSTOM).put(Im.CUSTOM_PROTOCOL, known ? null
+                    : out.string(Im.CUSTOM_PROTOCOL).isEmpty() ? "Chat" : out.string(Im.CUSTOM_PROTOCOL));
         }
-        applyLabels(card, before.labels, phone.labels, rewrite);
+        int type = row.number(Phone.TYPE);
+        String label = type == Phone.TYPE_CUSTOM ? out.string(Phone.LABEL) : "";
+        if (kind.equals(Event.CONTENT_ITEM_TYPE)) {
+            String date = date(out.string(Event.START_DATE), "");
+            Row typed = type == Event.TYPE_BIRTHDAY || type == Event.TYPE_ANNIVERSARY
+                    ? out.put(Event.LABEL, null) : occasion(label);
+            return new Row(kind).put(Event.START_DATE, date).put(Event.TYPE, typed.values.get(Event.TYPE))
+                    .put(Event.LABEL, typed.string(Event.LABEL));
+        }
+        if (kind.equals(Relation.CONTENT_ITEM_TYPE)) {
+            String known = type > 0 && type < RELATIONS.length ? RELATIONS[type] : label;
+            return relation(new ArrayList<String>(), known, out.string(Relation.NAME));
+        }
+        String[] names = kind.equals(Phone.CONTENT_ITEM_TYPE) ? PHONE_NAMES
+                : kind.equals(Website.CONTENT_ITEM_TYPE) ? WEBSITE_NAMES : new String[0];
+        if (type > 0 && type < names.length && !names[type].isEmpty()) {
+            label = names[type];
+        }
+        // The same way the words of a vCard are understood.
+        Row typed = typed(new Row(kind), label.isEmpty() ? Arrays.asList(wordsOf(kind, type))
+                : new ArrayList<String>(), label);
+        return out.put(Phone.TYPE, typed.values.get(Phone.TYPE)).put(Phone.LABEL, typed.string(Phone.LABEL));
     }
 
-    private static void applyName(ContentLines.Block card, Row was, Row now, boolean rewrite) {
-        boolean structured = false;
-        for (String column : NAME_COLUMNS) {
-            structured |= !was.string(column).isEmpty();
-        }
-        String shown = now.string(StructuredName.DISPLAY_NAME);
-        boolean sameShown = shown.equals(was.string(StructuredName.DISPLAY_NAME));
-        ContentLines.Line full = card.line("FN");
-        if (!sameShown || rewrite && full != null && !full.value().isEmpty()) {
-            if (full == null) {
-                full = card.add("", "FN", "");
-            }
-            setText(full, shown);
-        }
-        // Where the card has no separate parts, Android makes them up from the whole name.
-        if (structured || !sameShown) {
-            ContentLines.Line parts = card.line("N");
-            if (parts == null) {
-                parts = card.add("", "N", ";;;;");
-            }
-            setComponents(parts, NAME_COLUMNS, was, now, rewrite);
-        }
-        for (int i = 0; i < PHONETIC_LINES.length; i++) {
-            String text = now.string(PHONETIC_COLUMNS[i]);
-            ContentLines.Line line = card.line(PHONETIC_LINES[i]);
-            if (!text.equals(was.string(PHONETIC_COLUMNS[i])) || rewrite && line != null) {
-                if (text.isEmpty()) {
-                    if (line != null && !text(line).isEmpty()) {
-                        card.remove(line);
-                    }
-                } else {
-                    setText(line == null ? card.add("", PHONETIC_LINES[i], "") : line, text);
-                }
+    /** The details of one kind that say something. */
+    static List<Row> plainRows(Contact contact, String mimeType) {
+        List<Row> out = new ArrayList<>();
+        for (Row row : contact.rows(mimeType)) {
+            Row plain = plain(row);
+            if (plain != null) {
+                out.add(plain);
             }
         }
+        return out;
     }
 
-    private static void setText(ContentLines.Line line, String text) {
-        dropQuotedPrintable(line);
-        line.setValue(ContentLines.escape(text));
+    /** A contact's name; one without any goes by whatever else is known. */
+    static Row plainName(Contact contact) {
+        Row row = contact.name();
+        Row out = new Row(StructuredName.CONTENT_ITEM_TYPE);
+        for (String column : columns(StructuredName.CONTENT_ITEM_TYPE)) {
+            out.put(column, row == null ? null : ContentLines.clean(row.string(column)).replace('\n', ' ').trim());
+        }
+        if (out.string(StructuredName.DISPLAY_NAME).isEmpty()) {
+            out.put(StructuredName.DISPLAY_NAME, insteadOfName(contact.rows));
+        }
+        return out;
     }
 
-    private static void dropQuotedPrintable(ContentLines.Line line) {
-        if (line.paramList("ENCODING").contains("quoted-printable")) {
-            line.setParam("ENCODING", null);
-            line.setParam("CHARSET", null);
-        }
-    }
-
-    private static void setComponents(ContentLines.Line line, String[] columns, Row was, Row now, boolean rewrite) {
-        boolean changed = rewrite;
-        for (String column : columns) {
-            changed |= !now.string(column).equals(was.string(column));
-        }
-        if (!changed) {
-            return;
-        }
-        List<String> parts = ContentLines.split(line.value(), ';');
-        boolean encoded = line.paramList("ENCODING").contains("quoted-printable");
-        for (int i = 0; i < columns.length; i++) {
-            while (parts.size() <= i) {
-                parts.add("");
-            }
-            String text = now.string(columns[i]);
-            if (encoded || rewrite || !text.equals(was.string(columns[i]))) {
-                parts.set(i, ContentLines.escape(text));
+    static Set<String> plainLabels(Contact contact) {
+        Set<String> out = new LinkedHashSet<>();
+        for (String label : contact.labels) {
+            String plain = ContentLines.clean(label).replace('\n', ' ').trim();
+            if (!plain.isEmpty()) {
+                out.add(plain);
             }
         }
-        dropQuotedPrintable(line);
-        line.setValue(ContentLines.join(parts, ';'));
+        return out;
     }
 
-    private static int indexOf(List<Row> rows, Row wanted) {
-        for (int i = 0; i < rows.size(); i++) {
-            if (key(rows.get(i)).equals(key(wanted))) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    private static String key(Row row) {
+    static String key(Row row) {
         StringBuilder out = new StringBuilder();
         for (String column : columns(row.mimeType)) {
             out.append(row.string(column)).append('\u0001');
@@ -697,302 +720,243 @@ final class ContactMapper {
         return out.toString();
     }
 
-    private static void change(ContentLines.Block card, Entry entry, Row now, boolean rewrite) {
-        Row was = entry.row;
-        String kind = was.mimeType;
-        if (kind.equals(Organization.CONTENT_ITEM_TYPE)) {
-            changeCompany(card, entry, now, rewrite);
-            return;
+    /** What a contact says about one group of details. The order within it doesn't count. */
+    static String content(Contact contact, String group) {
+        if (group.equals(NAME)) {
+            return key(plainName(contact));
+        } else if (group.equals(LABELS)) {
+            return new TreeSet<>(plainLabels(contact)).toString();
+        } else if (group.equals(PHOTO)) {
+            return !contact.photoKey.isEmpty() ? contact.photoKey
+                    : contact.photo == null ? "" : Fingerprint.hash(contact.photo);
         }
-        ContentLines.Line line = entry.line;
-        if (kind.equals(StructuredPostal.CONTENT_ITEM_TYPE)) {
-            setComponents(line, ADDRESS_COLUMNS, was, now, rewrite);
-        } else if (kind.equals(Event.CONTENT_ITEM_TYPE)) {
-            if (rewrite || !was.string(Event.START_DATE).equals(now.string(Event.START_DATE))) {
-                setDate(line, now.string(Event.START_DATE));
-            }
-        } else if (kind.equals(Im.CONTENT_ITEM_TYPE)) {
-            String old = text(line);
-            String name = now.string(Im.DATA);
-            int colon = old.indexOf(':');
-            String lead = colon < 0 ? "" : old.substring(0, old.length() - was.string(Im.DATA).length());
-            int protocol = now.number(Im.PROTOCOL);
-            if (!now.string(Im.PROTOCOL).equals(was.string(Im.PROTOCOL))
-                    || !now.string(Im.CUSTOM_PROTOCOL).equals(was.string(Im.CUSTOM_PROTOCOL))) {
-                line.setParam("X-SERVICE-TYPE", protocol >= 0 ? null : now.string(Im.CUSTOM_PROTOCOL));
-                lead = protocol >= 0 && protocol < CHAT_SCHEMES.length ? CHAT_SCHEMES[protocol] + ":" : "x-apple:";
-            }
-            setText(line, lead + name);
-        } else {
-            String column = columns(kind)[0];
-            if (rewrite || !was.string(column).equals(now.string(column))) {
-                boolean uri = kind.equals(Phone.CONTENT_ITEM_TYPE) && line.value().regionMatches(true, 0, "tel:", 0, 4);
-                setText(line, (uri ? line.value().substring(0, 4) : "") + now.string(column));
-            }
-        }
-        changeType(card, line, was, now, rewrite);
-    }
-
-    private static void changeCompany(ContentLines.Block card, Entry entry, Row now, boolean rewrite) {
-        Row was = entry.row;
-        String company = now.string(Organization.COMPANY);
-        String department = now.string(Organization.DEPARTMENT);
-        boolean newCompany = !company.equals(was.string(Organization.COMPANY));
-        boolean newDepartment = !department.equals(was.string(Organization.DEPARTMENT));
-        if (entry.line != null && (rewrite || newCompany || newDepartment)
-                || entry.line == null && !(company + department).isEmpty()) {
-            ContentLines.Line line = entry.line == null ? card.add("", "ORG", "") : entry.line;
-            List<String> units = ContentLines.split(line.value(), ';');
-            if (rewrite || newCompany) {
-                units.set(0, ContentLines.escape(company));
-            }
-            if (newDepartment) {
-                units = new ArrayList<>(units.subList(0, 1));
-                units.add(ContentLines.escape(department));
-            }
-            dropQuotedPrintable(line);
-            line.setValue(ContentLines.join(units, ';'));
-        }
-        String title = now.string(Organization.TITLE);
-        if (rewrite && entry.title != null || !title.equals(was.string(Organization.TITLE))) {
-            if (!title.isEmpty()) {
-                setText(entry.title == null ? card.add("", "TITLE", "") : entry.title, title);
-            } else if (entry.title != null && !text(entry.title).isEmpty()) {
-                card.remove(entry.title);
-            }
-        }
-    }
-
-    private static void setDate(ContentLines.Line line, String date) {
-        String old = text(line);
-        int length = dateLength(old);
-        if (length == 0 || !date.matches("([0-9]{4}|-)-[0-9]{2}-[0-9]{2}")) {
-            setText(line, date);
-            return;
-        }
-        boolean dashes = old.substring(0, length).matches(".*[0-9]-[0-9].*");
-        String next = date;
-        if (date.startsWith("--")) {
-            String omitted = line.param("X-APPLE-OMIT-YEAR");
-            if (!omitted.isEmpty()) {
-                next = omitted + date.substring(1);
-            }
-        } else if (line.hasParam("X-APPLE-OMIT-YEAR")) {
-            line.setParam("X-APPLE-OMIT-YEAR", null);
-        }
-        if (!dashes) {
-            next = next.startsWith("--") ? "--" + next.substring(2).replace("-", "") : next.replace("-", "");
-        }
-        dropQuotedPrintable(line);
-        line.setValue(next + old.substring(length));
-    }
-
-    /** Replaces the words that name the type and keeps the others, such as the preferred mark. */
-    private static void changeType(ContentLines.Block card, ContentLines.Line line, Row was, Row now,
-                                   boolean rewrite) {
-        String kind = was.mimeType;
-        boolean phoneLike = kind.equals(Phone.CONTENT_ITEM_TYPE) || kind.equals(Email.CONTENT_ITEM_TYPE)
-                || kind.equals(StructuredPostal.CONTENT_ITEM_TYPE) || kind.equals(Website.CONTENT_ITEM_TYPE);
-        boolean same = was.string(Phone.TYPE).equals(now.string(Phone.TYPE))
-                && was.string(Phone.LABEL).equals(now.string(Phone.LABEL));
-        if (same && !rewrite || !phoneLike && same || kind.equals(Im.CONTENT_ITEM_TYPE)
-                || kind.equals(Nickname.CONTENT_ITEM_TYPE) || kind.equals(Note.CONTENT_ITEM_TYPE)) {
-            return;
-        }
-        String label = now.string(Phone.LABEL);
-        boolean custom = !label.isEmpty();
-        String beside = label(card, line);
-        if (!beside.isEmpty()) {
-            // The name stands in a line of its own.
-            if (!same) {
-                for (ContentLines.Line other : card.lines("X-ABLABEL")) {
-                    if (other.group.equalsIgnoreCase(line.group)) {
-                        if (custom) {
-                            setText(other, label);
-                        } else {
-                            card.remove(other);
-                        }
-                    }
-                }
-            }
-            if (custom || same) {
-                return;
-            }
-        }
-        if (!phoneLike) {
-            String word = kind.equals(Relation.CONTENT_ITEM_TYPE) && !custom
-                    ? RELATIONS[now.number(Relation.TYPE)] : label.toLowerCase(Locale.US);
-            line.setParam("TYPE", word.isEmpty() ? null : word);
-            return;
-        }
-        List<String> words = new ArrayList<>(Arrays.asList(custom ? new String[]{label}
-                : wordsOf(kind, now.number(Phone.TYPE))));
-        TreeSet<String> had = new TreeSet<>();
-        List<String> next = new ArrayList<>();
-        for (ContentLines.Param param : line.params) {
-            if (param.name.equals("TYPE")) {
-                for (String value : param.values) {
-                    for (String word : value.split(",")) {
-                        String plain = word.trim().toLowerCase(Locale.US);
-                        had.add(plain);
-                        if (SIDE_WORDS.contains(plain)) {
-                            next.add(word.trim());
-                        }
-                    }
+        List<String> out = new ArrayList<>();
+        for (String[] kind : KINDS) {
+            if (kind[1].equals(group)) {
+                for (Row row : plainRows(contact, kind[0])) {
+                    out.add(key(row));
                 }
             }
         }
-        TreeSet<String> wanted = new TreeSet<>();
-        for (String word : next) {
-            wanted.add(word.toLowerCase(Locale.US));
-        }
-        for (String word : words) {
-            wanted.add(word.toLowerCase(Locale.US));
-            next.add(word);
-        }
-        if (same && type(kind, new ArrayList<>(had)) == now.number(Phone.TYPE) || had.equals(wanted)) {
-            return;
-        }
-        for (int i = line.params.size() - 1; i > 0; i--) {
-            if (line.params.get(i).name.equals("TYPE")) {
-                boolean first = true;
-                for (int k = 0; k < i; k++) {
-                    first &= !line.params.get(k).name.equals("TYPE");
-                }
-                if (!first) {
-                    line.params.remove(i);
-                }
-            }
-        }
-        line.setParam("TYPE", null);
-        if (!next.isEmpty()) {
-            ContentLines.Param param = new ContentLines.Param("TYPE");
-            param.values.addAll(next);
-            line.params.add(param);
-        }
-    }
-
-    private static void remove(ContentLines.Block card, Entry entry) {
-        for (ContentLines.Line line : new ContentLines.Line[]{entry.line, entry.title}) {
-            if (line == null) {
-                continue;
-            }
-            card.remove(line);
-            if (!line.group.isEmpty()) {
-                for (ContentLines.Line label : card.lines("X-ABLABEL")) {
-                    if (label.group.equalsIgnoreCase(line.group)) {
-                        card.remove(label);
-                    }
-                }
-            }
-        }
-    }
-
-    private static void create(ContentLines.Block card, Row row) {
-        String kind = row.mimeType;
-        Row none = new Row(kind);
-        if (kind.equals(Organization.CONTENT_ITEM_TYPE)) {
-            changeCompany(card, new Entry(none, null, null), row, false);
-            return;
-        }
-        String name = kind.equals(Phone.CONTENT_ITEM_TYPE) ? "TEL" : kind.equals(Email.CONTENT_ITEM_TYPE) ? "EMAIL"
-                : kind.equals(StructuredPostal.CONTENT_ITEM_TYPE) ? "ADR" : kind.equals(Website.CONTENT_ITEM_TYPE) ? "URL"
-                : kind.equals(Im.CONTENT_ITEM_TYPE) ? "IMPP" : kind.equals(Relation.CONTENT_ITEM_TYPE) ? "RELATED"
-                : kind.equals(Nickname.CONTENT_ITEM_TYPE) ? "NICKNAME" : kind.equals(Note.CONTENT_ITEM_TYPE) ? "NOTE"
-                : row.number(Event.TYPE) == Event.TYPE_BIRTHDAY ? "BDAY"
-                : row.number(Event.TYPE) == Event.TYPE_ANNIVERSARY ? "ANNIVERSARY" : "X-ABDATE";
-        ContentLines.Line line = card.add("", name, "");
-        change(card, new Entry(none, line, null), row, false);
-    }
-
-    private static void applyLabels(ContentLines.Block card, Set<String> was, Set<String> now, boolean rewrite) {
-        if (was.equals(now) && !rewrite) {
-            return;
-        }
-        Set<String> added = new LinkedHashSet<>(now);
-        for (ContentLines.Line line : card.lines("CATEGORIES")) {
-            List<String> keep = new ArrayList<>();
-            for (String part : ContentLines.split(line.value(), ',')) {
-                String label = ContentLines.unescape(part).trim();
-                if (now.contains(label)) {
-                    keep.add(rewrite ? ContentLines.escape(label) : part);
-                    added.remove(label);
-                }
-            }
-            if (keep.isEmpty()) {
-                if (!text(line).isEmpty()) {
-                    card.remove(line);
-                }
-            } else {
-                line.setValue(ContentLines.join(keep, ','));
-            }
-        }
-        if (!added.isEmpty()) {
-            List<String> parts = new ArrayList<>();
-            for (String label : added) {
-                parts.add(ContentLines.escape(label));
-            }
-            card.add("", "CATEGORIES", ContentLines.join(parts, ','));
-        }
+        Collections.sort(out);
+        return out.toString();
     }
 
     // ------------------------------------------------------------
     //  Comparing
     // ------------------------------------------------------------
 
-    static Fingerprint fingerprint(Contact contact) {
-        Fingerprint out = new Fingerprint(VERSION);
-        Row name = contact.name();
-        out.put(NAME, name == null ? "" : key(name));
-        for (String[] kind : KINDS) {
-            TreeSet<String> content = new TreeSet<>();
-            int at = 0;
-            for (Row row : contact.rows(kind[0])) {
-                content.add(key(row) + at++);
-            }
-            out.put(kind[1], content.toString());
-        }
-        out.put(LABELS, new TreeSet<>(contact.labels).toString());
-        out.put(PHOTO, contact.photoKey);
-        return out;
-    }
-
-    /** See {@link EventMapper#selfCheck}. */
-    static List<String> selfCheck(String text, Contact phone) {
+    static List<String> groups() {
         List<String> out = new ArrayList<>();
-        try {
-            ContentLines.Document original = parse(text);
-            if (!original.text().equals(text)) {
-                out.add("file");
-            }
-            Contact expected = toPhone(original);
-            if (expected.photo != null && phone.photoKey.isEmpty()) {
-                out.add("PHOTO");
-            }
-            ContentLines.Document untouched = parse(text);
-            apply(untouched, phone, false);
-            addNames(out, ContentLines.missing(original.root, untouched.root), null);
-            addNames(out, ContentLines.missing(untouched.root, original.root), null);
+        out.add(NAME);
+        for (String[] kind : KINDS) {
+            out.add(kind[1]);
+        }
+        out.add(LABELS);
+        out.add(PHOTO);
+        return out;
+    }
 
-            ContentLines.Document rewritten = parse(text);
-            apply(rewritten, phone, true);
-            rewritten = parse(rewritten.text());
-            addNames(out, ContentLines.missing(original.root, rewritten.root), MAPPED_LINES);
-            Contact again = toPhone(rewritten);
-            for (String group : fingerprint(expected).differences(fingerprint(again))) {
-                addNames(out, Arrays.asList(group), null);
-            }
-        } catch (ContentLines.DamagedException | RuntimeException e) {
-            out.add("error: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+    @Override
+    public Fingerprint fingerprint(Contact contact) {
+        Fingerprint out = new Fingerprint(VERSION);
+        for (String group : groups()) {
+            out.put(group, content(contact, group));
         }
         return out;
     }
 
-    private static void addNames(List<String> out, List<String> names, List<String> except) {
-        for (String name : names) {
-            if ((except == null || !except.contains(name)) && !out.contains(name)) {
-                out.add(name);
+    @Override
+    public Set<String> changes(Fingerprint before, Contact now) {
+        List<String> differences = before.differences(fingerprint(now));
+        if (differences == null) {
+            return null;
+        }
+        // What isn't known from before doesn't count as changed.
+        Set<String> out = new LinkedHashSet<>(differences);
+        out.retainAll(before.groups());
+        return out;
+    }
+
+    /** Whether two contacts say the same in a group of details, as far as can be told. */
+    static boolean same(Contact phone, Contact server, String group) {
+        if (content(phone, group).equals(content(server, group))) {
+            return true;
+        }
+        if (!group.equals(NAME)) {
+            return false;
+        }
+        // Where the card has no separate parts of a name, Android makes them up from the whole.
+        Row mine = plainName(phone);
+        Row theirs = plainName(server);
+        for (String column : NAME_COLUMNS) {
+            if (!theirs.string(column).isEmpty()) {
+                return false;
             }
         }
+        for (String column : PHONETIC_COLUMNS) {
+            if (!theirs.string(column).equals(mine.string(column))) {
+                return false;
+            }
+        }
+        return mine.string(StructuredName.DISPLAY_NAME).equals(theirs.string(StructuredName.DISPLAY_NAME));
+    }
+
+    @Override
+    public Set<String> unsaved(Set<String> details, Contact phone, Contact server) {
+        Set<String> out = new LinkedHashSet<>();
+        for (String detail : details) {
+            if (server == null || !same(phone, server, detail)) {
+                out.add(detail);
+            }
+        }
+        return out;
+    }
+
+    @Override
+    public Set<String> answered(Set<String> details, Set<String> edits) {
+        Set<String> out = new LinkedHashSet<>(details);
+        out.retainAll(edits);
+        return out;
+    }
+
+    @Override
+    public Set<String> named(Set<String> details, Contact other, Contact phone) {
+        return details;
+    }
+
+    @Override
+    public Set<String> differing(Set<String> details, Contact other, Contact phone) {
+        Set<String> out = unsaved(details, other, phone);
+        if (nameless(other) && nameless(phone)) {
+            // Both go by something else that is known about them, and that isn't the name.
+            out.remove(NAME);
+        }
+        return out;
+    }
+
+    private static boolean nameless(Contact contact) {
+        Row row = contact.name();
+        for (String column : columns(StructuredName.CONTENT_ITEM_TYPE)) {
+            if (row != null && !ContentLines.clean(row.string(column)).trim().isEmpty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public Set<String> clashes(Set<String> details, Set<String> theirs, Contact phone, Contact server) {
+        Set<String> out = new LinkedHashSet<>(details);
+        out.retainAll(theirs);
+        return out;
+    }
+
+    @Override
+    public Contact combine(Contact phone, Contact other, Set<String> details) {
+        Contact out = new Contact();
+        for (Row row : phone.rows) {
+            if (!details.contains(group(row.mimeType))) {
+                out.rows.add(row);
+            }
+        }
+        for (Row row : other.rows) {
+            if (details.contains(group(row.mimeType))) {
+                out.rows.add(row);
+            }
+        }
+        out.labels.addAll(details.contains(LABELS) ? other.labels : phone.labels);
+        Contact pictured = details.contains(PHOTO) ? other : phone;
+        out.photo = pictured.photo;
+        out.photoKey = pictured.photoKey;
+        return out;
+    }
+
+    /** The group of details a kind of row belongs to. */
+    static String group(String mimeType) {
+        for (String[] kind : KINDS) {
+            if (kind[0].equals(mimeType)) {
+                return kind[1];
+            }
+        }
+        return NAME;
+    }
+
+    @Override
+    public Set<String> missing(Set<String> details, Contact other, Contact phone) {
+        return Collections.emptySet();
+    }
+
+    @Override
+    public Set<String> undoing(Set<String> details, Contact before, Contact phone) {
+        return details;
+    }
+
+    @Override
+    public Set<String> own(Fingerprint synced, Contact shown, Contact server) {
+        return Collections.emptySet();
+    }
+
+    @Override
+    public boolean staysHere(String detail) {
+        return false;
+    }
+
+    @Override
+    public boolean minor(String detail) {
+        return false;
+    }
+
+    @Override
+    public boolean regroups(Set<String> details, Contact phone) {
+        return false;
+    }
+
+    @Override
+    public boolean hasGuests(Contact contact) {
+        return false;
+    }
+
+    @Override
+    public boolean confidential(String text) {
+        return false;
+    }
+
+    @Override
+    public String uid(Contact contact) {
+        // Android has no place for it; the card keeps it.
+        return "";
+    }
+
+    @Override
+    public String title(Contact contact) {
+        return plainName(contact).string(StructuredName.DISPLAY_NAME);
+    }
+
+    @Override
+    public String merge(String text, Contact phone, Set<String> details, long now, Set<String> homeless)
+            throws ContentLines.DamagedException, UnwritableException {
+        return ContactWriter.merge(this, text, phone, details, now);
+    }
+
+    @Override
+    public String create(Contact phone, String uid, long now, Set<String> homeless) throws UnwritableException {
+        return ContactWriter.create(this, phone, uid, now);
+    }
+
+    @Override
+    public String rename(String text, String uid) throws ContentLines.DamagedException {
+        ContentLines.Document document = parse(text);
+        ContentLines.Line line = document.root.line("UID");
+        if (line == null) {
+            document.root.add("", "UID", uid);
+        } else {
+            line.setValue(uid);
+        }
+        return document.text();
+    }
+
+    static List<String> selfCheck(String text, Contact phone) {
+        return ContactWriter.selfCheck(text, phone);
     }
 }

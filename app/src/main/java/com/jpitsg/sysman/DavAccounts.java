@@ -79,6 +79,8 @@ final class DavAccounts {
         final Set<String> calendarHomes = new LinkedHashSet<>();
         final Set<String> contactHomes = new LinkedHashSet<>();
         final Set<String> addresses = new LinkedHashSet<>();
+        /** When the email addresses, also those of others who share, were last looked up. */
+        long addressesAt;
         final List<Place> places = new ArrayList<>();
 
         Place place(String uri) {
@@ -107,8 +109,16 @@ final class DavAccounts {
             return false;
         }
 
-        String address() {
+        private String address() {
             return addresses.isEmpty() ? "" : addresses.iterator().next();
+        }
+
+        /**
+         * The address that events in a calendar are organised from: its owner's, whoever that is. ""
+         * when the server doesn't know one.
+         */
+        String organizer(Place place) {
+            return place.shared && !place.owner.isEmpty() ? place.ownerAddress : address();
         }
     }
 
@@ -301,6 +311,7 @@ final class DavAccounts {
         readStrings(object, "calendar_homes", account.calendarHomes);
         readStrings(object, "contact_homes", account.contactHomes);
         readStrings(object, "addresses", account.addresses);
+        account.addressesAt = object.optLong("addresses_at");
         JSONArray places = object.getJSONArray("places");
         for (int i = 0; i < places.length(); i++) {
             JSONObject item = places.getJSONObject(i);
@@ -340,6 +351,7 @@ final class DavAccounts {
                 object.put("calendar_homes", new JSONArray(account.calendarHomes));
                 object.put("contact_homes", new JSONArray(account.contactHomes));
                 object.put("addresses", new JSONArray(account.addresses));
+                object.put("addresses_at", account.addressesAt);
                 JSONArray places = new JSONArray();
                 for (Place place : account.places) {
                     JSONObject item = new JSONObject();

@@ -28,12 +28,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
-import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.zip.GZIPOutputStream;
 
 /** All names, addresses and hosts in here are made up. */
 public final class DavTests {
-    private static final ZoneId ZONE = ZoneId.of("Europe/Vienna");
+    static final ZoneId ZONE = ZoneId.of("Europe/Vienna");
     private static int checks;
 
     public static void main(String[] args) throws Exception {
@@ -42,12 +42,29 @@ public final class DavTests {
         timeZones();
         events();
         contacts();
+        EventWritingTests.run();
+        ContactWritingTests.run();
         xml();
         http();
-        engine();
-        interruptions();
-        randomChanges();
+        changing();
+        SyncTests.run();
         System.out.println("OK, " + checks + " checks");
+    }
+
+    /** Puts changes into a text, where all of them have to find a place. */
+    static <C> String merged(DavFormat<C> format, String text, C content, Set<String> changes, long now)
+            throws Exception {
+        Set<String> homeless = new TreeSet<>();
+        String out = format.merge(text, content, changes, now, homeless);
+        equal(homeless, Collections.emptySet());
+        return out;
+    }
+
+    static <C> String made(DavFormat<C> format, C content, String uid, long now) throws Exception {
+        Set<String> homeless = new TreeSet<>();
+        String out = format.create(content, uid, now, homeless);
+        equal(homeless, Collections.emptySet());
+        return out;
     }
 
     static void equal(Object actual, Object expected) {
@@ -57,6 +74,11 @@ public final class DavTests {
         }
     }
 
+    /** Java's own generator begins almost the same for neighbouring numbers, so these are spread out first. */
+    static Random random(int round) {
+        return new Random(round * 0x9E3779B97F4A7C15L);
+    }
+
     static void check(boolean condition, String what) {
         checks++;
         if (!condition) {
@@ -64,7 +86,7 @@ public final class DavTests {
         }
     }
 
-    private static String crlf(String... lines) {
+    static String crlf(String... lines) {
         return String.join("\r\n", lines) + "\r\n";
     }
 
@@ -103,7 +125,7 @@ public final class DavTests {
         ContentLines.Line line = document.root.line("X-ODD");
         equal(line.value(), "value");
         equal(line.param("A"), "x;y:z");
-        equal(document.root.line("TEL").group, "item1");
+        equal(document.root.line("TEL").group(), "item1");
         equal(document.root.line("TEL").paramList("TYPE"), Arrays.asList("home", "voice"));
         equal(document.root.line("X-N").param("LABEL"), "a\nb\"c^");
         line.setValue("new");
@@ -126,6 +148,17 @@ public final class DavTests {
                 checks++;
             }
         }
+        // A copy kept only to put other details back leaves out whole files, but not where to find one.
+        String photo = ContentLines.fold("photo;ENCODING=b;TYPE=JPEG:" + new String(new char[5000]).replace("\0", "A"),
+                "\r\n");
+        String card = crlf("BEGIN:VCARD", "VERSION:3.0", "FN:Kim") + photo
+                + crlf("LOGO;VALUE=uri:https://example.com/logo.png", "END:VCARD");
+        equal(ContentLines.slim(ContentLines.parse(card, "VCARD")), card.replace(photo, ""));
+        String file = ContentLines.fold("ATTACH;ENCODING=BASE64;VALUE=BINARY:"
+                + new String(new char[5000]).replace("\0", "B"), "\r\n");
+        String calendar = crlf("BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:a", "ATTACH:https://example.com/a.pdf") + file
+                + crlf("END:VEVENT", "END:VCALENDAR");
+        equal(ContentLines.slim(ContentLines.parse(calendar, "VCALENDAR")), calendar.replace(file, ""));
     }
 
     // ------------------------------------------------------------ time zones
@@ -164,7 +197,7 @@ public final class DavTests {
 
     // ------------------------------------------------------------ events
 
-    private static final String NEXTCLOUD_EVENT = crlf("BEGIN:VCALENDAR", "CALSCALE:GREGORIAN", "VERSION:2.0",
+    static final String NEXTCLOUD_EVENT = crlf("BEGIN:VCALENDAR", "CALSCALE:GREGORIAN", "VERSION:2.0",
             "PRODID:-//IDN nextcloud.com//Calendar app 3.5.0//EN", "BEGIN:VEVENT", "CREATED:20260102T080000Z",
             "DTSTAMP:20260102T080100Z", "LAST-MODIFIED:20260102T080100Z", "SEQUENCE:2", "UID:event-1@example.com",
             "DTSTART;TZID=Europe/Berlin:20260115T140000", "DTEND;TZID=Europe/Berlin:20260115T153000",
@@ -186,20 +219,20 @@ public final class DavTests {
             "BEGIN:STANDARD", "TZOFFSETFROM:+0200", "TZOFFSETTO:+0100", "TZNAME:CET", "DTSTART:19701025T030000",
             "RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU", "END:STANDARD", "END:VTIMEZONE", "END:VCALENDAR");
 
-    private static String event(String... lines) {
+    static String event(String... lines) {
         return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Example//EN\r\nBEGIN:VEVENT\r\nUID:x\r\n"
                 + crlf(lines) + "END:VEVENT\r\nEND:VCALENDAR\r\n";
     }
 
-    private static EventMapper.Unit phone(String text) throws Exception {
+    static EventMapper.Unit phone(String text) throws Exception {
         return mapper().toPhone(EventMapper.parse(text));
     }
 
-    private static EventMapper mapper() {
+    static EventMapper mapper() {
         return new EventMapper(ZONE, "owner@example.com");
     }
 
-    private static long at(String zone, int year, int month, int day, int hour, int minute) {
+    static long at(String zone, int year, int month, int day, int hour, int minute) {
         return TimeZones.millis(LocalDateTime.of(year, month, day, hour, minute), ZoneId.of(zone));
     }
 
@@ -308,36 +341,26 @@ public final class DavTests {
         // The self-check has to notice what the phone altered by itself.
         unit = phone(NEXTCLOUD_EVENT);
         unit.rows.get(0).values.put(Events.EVENT_LOCATION, "Room 1");
-        equal(mapper().selfCheck(NEXTCLOUD_EVENT, unit), Arrays.asList("LOCATION"));
+        equal(mapper().selfCheck(NEXTCLOUD_EVENT, unit), Arrays.asList("place"));
         unit = phone(NEXTCLOUD_EVENT);
         unit.rows.get(0).reminders.clear();
-        check(mapper().selfCheck(NEXTCLOUD_EVENT, unit).toString().contains("VALARM"), "lost reminder unnoticed");
-
-        // An edit touches its own lines only.
-        unit = phone(NEXTCLOUD_EVENT);
-        unit.rows.get(0).values.put(Events.TITLE, "New, name");
-        unit.rows.get(0).values.put(Events.DTSTART, at("Europe/Berlin", 2026, 1, 15, 15, 0));
-        ContentLines.Document edited = EventMapper.parse(NEXTCLOUD_EVENT);
-        mapper().apply(edited, unit, false);
-        equal(edited.text(), NEXTCLOUD_EVENT.replace("Team meeting\\, weekly", "New\\, name")
-                .replace("DTSTART;TZID=Europe/Berlin:20260115T140000", "DTSTART;TZID=Europe/Berlin:20260115T150000")
-                .replace("DTEND;TZID=Europe/Berlin:20260115T153000", "DTEND;TZID=Europe/Berlin:20260115T163000"));
+        check(mapper().selfCheck(NEXTCLOUD_EVENT, unit).contains("reminders"), "lost reminder unnoticed");
 
         // Which details differ.
         unit = phone(NEXTCLOUD_EVENT);
-        Fingerprint before = EventMapper.fingerprint(unit);
+        Fingerprint before = mapper().fingerprint(unit);
         unit.rows.get(1).values.put(Events.TITLE, "Other");
         unit.rows.get(0).reminders.add(new EventMapper.Reminder(5, 1));
-        equal(Fingerprint.read(before.toString()).differences(EventMapper.fingerprint(unit)),
-                Arrays.asList("title", "reminders"));
+        equal(mapper().changes(Fingerprint.read(before.toString()), unit).toString(),
+                "[reminders, title@20260129T130000Z]");
         unit = phone(NEXTCLOUD_EVENT);
         unit.rows.remove(1);
-        check(before.differences(EventMapper.fingerprint(unit)).contains("occurrences"), "a missing occurrence shows");
+        equal(mapper().changes(before, unit).toString(), "[own@20260129T130000Z]");
         equal(Fingerprint.read("").differences(before), null);
         Fingerprint forgotten = Fingerprint.read(before.toString());
         forgotten.remove(EventMapper.REMINDERS);
         equal(forgotten.part(EventMapper.REMINDERS), "");
-        equal(Fingerprint.read(forgotten.toString()).differences(before), Collections.emptyList());
+        equal(Fingerprint.read(forgotten.toString()).differences(before), Arrays.asList(EventMapper.REMINDERS));
 
         for (String bad : new String[]{"BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
                 event("SUMMARY:No start"), event("DTSTART:20261345T000000Z"), event("DTSTART:soon")}) {
@@ -352,7 +375,7 @@ public final class DavTests {
 
     // ------------------------------------------------------------ contacts
 
-    private static final String APPLE_CARD = crlf("BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Example Inc.//EN",
+    static final String APPLE_CARD = crlf("BEGIN:VCARD", "VERSION:3.0", "PRODID:-//Example Inc.//EN",
             "N:Example;Robin;Lee,Ann;Dr.;", "FN:Dr. Robin Lee Ann Example", "NICKNAME:Rob",
             "ORG:Example Corp\\, Ltd.;Research;Team 4", "TITLE:Lead",
             "EMAIL;type=INTERNET;type=HOME;type=pref:robin@example.com",
@@ -367,11 +390,11 @@ public final class DavTests {
             "X-SOCIALPROFILE;type=example:https://example.com/robin",
             "PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRgABAQ", " ==", "UID:card-1", "REV:20260101T000000Z", "END:VCARD");
 
-    private static String card(String... lines) {
+    static String card(String... lines) {
         return "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:y\r\n" + crlf(lines) + "END:VCARD\r\n";
     }
 
-    private static ContactMapper.Contact person(String text) throws Exception {
+    static ContactMapper.Contact person(String text) throws Exception {
         ContactMapper.Contact contact = ContactMapper.toPhone(ContactMapper.parse(text));
         contact.photoKey = contact.photo == null ? "" : "photo";
         return contact;
@@ -442,19 +465,13 @@ public final class DavTests {
             equal(ContactMapper.selfCheck(sample, person(sample)), Collections.<String>emptyList());
         }
 
-        // Names made up by the phone are no edit; a changed number is, and touches one line.
+        // Names made up by the phone are no edit.
         contact = person(four);
         contact.name().put(StructuredName.GIVEN_NAME, "Kim").put(StructuredName.FAMILY_NAME, "Example");
         equal(ContactMapper.selfCheck(four, contact), Collections.<String>emptyList());
-        contact.rows(Phone.CONTENT_ITEM_TYPE).get(0).put(Phone.NUMBER, "+1-555-010-0009");
-        contact.labels.add("New");
-        ContentLines.Document edited = ContactMapper.parse(four);
-        ContactMapper.apply(edited, contact, false);
-        equal(edited.text(), four.replace("tel:+1-555-010-0003", "tel:+1-555-010-0009")
-                .replace("END:VCARD", "CATEGORIES:New\r\nEND:VCARD"));
         contact = person(APPLE_CARD);
         contact.rows.remove(contact.rows(Email.CONTENT_ITEM_TYPE).get(1));
-        check(ContactMapper.selfCheck(APPLE_CARD, contact).contains("EMAIL"), "lost address unnoticed");
+        equal(ContactMapper.selfCheck(APPLE_CARD, contact), Arrays.asList("emails"));
         contact = person(APPLE_CARD);
         contact.photoKey = "";
         equal(ContactMapper.selfCheck(APPLE_CARD, contact), Arrays.asList("PHOTO"));
@@ -506,6 +523,7 @@ public final class DavTests {
         final ServerSocket server = new ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress());
         final List<byte[]> replies = Collections.synchronizedList(new ArrayList<byte[]>());
         final List<String> requests = Collections.synchronizedList(new ArrayList<String>());
+        final List<String> bodies = Collections.synchronizedList(new ArrayList<String>());
         volatile int connections;
 
         Script() throws IOException {
@@ -517,6 +535,20 @@ public final class DavTests {
         Script then(String reply) {
             replies.add(reply.getBytes(StandardCharsets.UTF_8));
             return this;
+        }
+
+        Script then(int status, String body, String... headers) {
+            StringBuilder out = new StringBuilder("HTTP/1.1 " + status + " x\r\n");
+            for (String header : headers) {
+                out.append(header).append("\r\n");
+            }
+            return then(out + "Content-Length: " + body.getBytes(StandardCharsets.UTF_8).length + "\r\n\r\n" + body);
+        }
+
+        /** The last request, with its body behind it. Every reply has to be used up by then. */
+        String last() {
+            equal(replies.size(), 0);
+            return requests.get(requests.size() - 1) + bodies.get(bodies.size() - 1);
         }
 
         @Override
@@ -544,10 +576,12 @@ public final class DavTests {
                         }
                         java.util.regex.Matcher length = java.util.regex.Pattern.compile("Content-Length: (\\d+)")
                                 .matcher(text);
+                        ByteArrayOutputStream body = new ByteArrayOutputStream();
                         for (int i = length.find() ? Integer.parseInt(length.group(1)) : 0; i > 0; i--) {
-                            in.read();
+                            body.write(in.read());
                         }
                         requests.add(text);
+                        bodies.add(body.toString("UTF-8"));
                         byte[] reply = replies.remove(0);
                         if (reply.length == 0) {
                             break;
@@ -669,368 +703,222 @@ public final class DavTests {
         }
     }
 
+    /** A list of answers: an address and its properties, one after the other. */
+    private static String listed(String... hrefsAndProperties) {
+        StringBuilder out = new StringBuilder("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" "
+                + "xmlns:c=\"urn:ietf:params:xml:ns:caldav\" xmlns:card=\"urn:ietf:params:xml:ns:carddav\" "
+                + "xmlns:nc=\"http://nextcloud.com/ns\">");
+        for (int i = 0; i < hrefsAndProperties.length; i += 2) {
+            out.append("<d:response><d:href>").append(hrefsAndProperties[i]).append("</d:href><d:propstat><d:prop>")
+                    .append(hrefsAndProperties[i + 1])
+                    .append("</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");
+        }
+        return out.append("</d:multistatus>").toString();
+    }
+
+    /** How changes are sent, and what the answers are taken for. */
+    private static void changing() throws Exception {
+        Script script = new Script();
+        DavHttp http = client(script);
+        http.signInUnasked();
+        DavClient client = new DavClient(http);
+        DavSyncEngine.Server events = client.collection("https://cloud.example.com/dav/alex/home/",
+                DavClient.KIND_CALENDAR, Collections.singletonList("https://cloud.example.com/dav/alex/work/"));
+        DavSyncEngine.Server people = client.collection("https://cloud.example.com/dav/alex/people/",
+                DavClient.KIND_CONTACTS, Collections.singletonList("https://cloud.example.com/dav/alex/clients/"));
+
+        // Only this version is replaced, and lines end the way the standard wants it.
+        script.then(204, "", "ETag: \"2\"");
+        DavSyncEngine.Answer answer = events.save("a%20b.ics", "\"1\"", "BEGIN:VCALENDAR\nSUMMARY:Grüße\r\nEND:VCALENDAR\r\n");
+        equal(answer.outcome + " " + answer.tag, DavSyncEngine.Answer.DONE + " \"2\"");
+        String sent = script.last();
+        check(sent.startsWith("PUT /dav/alex/home/a%20b.ics HTTP/1.1\r\n") && sent.contains("\r\nIf-Match: \"1\"\r\n")
+                && !sent.contains("If-None-Match") && sent.contains("\r\nContent-Type: text/calendar; charset=utf-8\r\n")
+                && sent.endsWith("\r\n\r\nBEGIN:VCALENDAR\r\nSUMMARY:Grüße\r\nEND:VCALENDAR\r\n"), sent);
+        // A new one must not be there yet. Not every server says what version it has made of it.
+        for (String tag : new String[]{"X-Nothing: 1", "ETag: W/\"3\""}) {
+            script.then(201, "", tag);
+            answer = people.save("new.vcf", "", "BEGIN:VCARD\r\nEND:VCARD\r\n");
+            equal(answer.outcome + " " + answer.tag, DavSyncEngine.Answer.DONE + " ");
+            sent = script.last();
+            check(sent.startsWith("PUT /dav/alex/people/new.vcf ") && sent.contains("\r\nIf-None-Match: *\r\n")
+                    && !sent.contains("If-Match") && sent.contains("Content-Type: text/vcard; charset=utf-8"), sent);
+        }
+        script.then(204, "");
+        equal(events.delete("a.ics", "\"1\"").outcome, DavSyncEngine.Answer.DONE);
+        sent = script.last();
+        check(sent.startsWith("DELETE /dav/alex/home/a.ics ") && sent.contains("\r\nIf-Match: \"1\"\r\n"), sent);
+        int asked = script.requests.size();
+        equal(events.delete("a.ics", "").outcome, DavSyncEngine.Answer.REFUSED);
+        equal(script.requests.size(), asked);
+
+        int[][] outcomes = {{200, DavSyncEngine.Answer.DONE}, {207, DavSyncEngine.Answer.CHANGED},
+                {301, DavSyncEngine.Answer.REFUSED}, {302, DavSyncEngine.Answer.REFUSED},
+                {400, DavSyncEngine.Answer.REFUSED}, {403, DavSyncEngine.Answer.REFUSED},
+                {404, DavSyncEngine.Answer.CHANGED}, {405, DavSyncEngine.Answer.REFUSED},
+                {409, DavSyncEngine.Answer.CHANGED}, {410, DavSyncEngine.Answer.CHANGED},
+                {412, DavSyncEngine.Answer.CHANGED}, {413, DavSyncEngine.Answer.REFUSED},
+                {415, DavSyncEngine.Answer.REFUSED}, {501, DavSyncEngine.Answer.REFUSED}};
+        for (int[] outcome : outcomes) {
+            for (int i = 0; i < 2; i++) {
+                script.then(outcome[0], "", "Location: https://cloud.example.com/else/");
+                asked = script.requests.size();
+                equal(outcome[0] + " " + (i == 0 ? events.save("a.ics", "\"1\"", "x") : people.delete("a.vcf", "\"1\"")).outcome,
+                        outcome[0] + " " + outcome[1]);
+                // Never sent on to somewhere else.
+                equal(script.requests.size(), asked + 1);
+            }
+        }
+        int[][] troubles = {{408, DavException.TEMPORARY}, {423, DavException.TEMPORARY}, {429, DavException.TEMPORARY},
+                {500, DavException.TEMPORARY}, {502, DavException.TEMPORARY}, {503, DavException.TEMPORARY},
+                {504, DavException.TEMPORARY}, {507, DavException.TEMPORARY}, {401, DavException.SIGN_IN}};
+        for (int[] trouble : troubles) {
+            for (int i = 0; i < 2; i++) {
+                script.then(trouble[0], "");
+                try {
+                    if (i == 0) {
+                        events.save("a.ics", "", "x");
+                    } else {
+                        events.delete("a.ics", "\"1\"");
+                    }
+                    check(false, "no trouble with " + trouble[0]);
+                } catch (DavException e) {
+                    equal(e.status + " " + e.kind, trouble[0] + " " + trouble[1]);
+                }
+                equal(script.replies.size(), 0);
+            }
+        }
+
+        // A kept connection the server has given up meanwhile: once more, with the same condition. A new
+        // one that breaks is another matter.
+        script.then(204, "").then("").then(412, "");
+        equal(events.delete("a.ics", "\"1\"").outcome, DavSyncEngine.Answer.DONE);
+        asked = script.requests.size();
+        equal(events.save("a.ics", "\"1\"", "x").outcome, DavSyncEngine.Answer.CHANGED);
+        equal(script.requests.size(), asked + 2);
+        equal(script.requests.get(asked), script.requests.get(asked + 1));
+        equal(script.bodies.get(asked), "x");
+        script.then(204, "", "Connection: close").then("");
+        events.delete("a.ics", "\"1\"");
+        asked = script.requests.size();
+        try {
+            events.save("a.ics", "\"1\"", "x");
+            check(false, "no answer, yet no trouble");
+        } catch (DavException e) {
+            equal(e.kind, DavException.TEMPORARY);
+        }
+        equal(script.requests.size(), asked + 1);
+
+        // The text to change: never compressed on the way, since that alters the version tag.
+        String text = event("DTSTART:20261224T090000Z", "SUMMARY:Dentist");
+        script.then(200, text, "ETag: \"1\"", "Content-Type: text/calendar");
+        DavSyncEngine.Item item = events.original("a.ics");
+        equal(item.tag + item.text, "\"1\"" + text);
+        sent = script.last();
+        check(sent.startsWith("GET /dav/alex/home/a.ics ") && sent.contains("Accept-Encoding: identity"), sent);
+        // With a weak tag the list is asked. Without a real one there, either, nothing can be replaced.
+        for (String tag : new String[]{"\"1\"", "W/\"1\"", ""}) {
+            script.then(200, text, "ETag: W/\"1\"").then(207, listed("/dav/alex/home/a.ics", "<d:getetag>" + tag
+                    + "</d:getetag><c:calendar-data>" + DavXml.escape(text) + "</c:calendar-data>"));
+            equal(events.original("a.ics").tag, tag.startsWith("\"") ? tag : "");
+            check(script.last().startsWith("REPORT /dav/alex/home/ "), script.last());
+        }
+        // Gone only when the list says so, too. A file may merely be out of reach.
+        script.then(404, "").then(207, listed("/dav/alex/home/a.ics", "<d:getetag>\"1\"</d:getetag><c:calendar-data>"
+                + DavXml.escape(text) + "</c:calendar-data>"));
+        equal(events.original("a.ics").tag, "\"1\"");
+        script.then(404, "").then(207, listed());
+        equal(events.original("a.ics"), null);
+        for (int status : new int[]{500, 503, 401, 429}) {
+            script.then(status, "");
+            try {
+                events.original("a.ics");
+                check(false, "read with " + status);
+            } catch (DavException e) {
+                equal(e.status, status);
+            }
+        }
+        script.then(200, "<html>Sign in to this Wi-Fi</html>", "Content-Type: text/html; charset=utf-8");
+        try {
+            events.original("a.ics");
+            check(false, "a web page taken for an event");
+        } catch (DavException e) {
+            equal(e.kind, DavException.PROTOCOL);
+        }
+        // Contacts are asked for in the way that gives the stored text.
+        script.then(207, listed("/dav/alex/people/a.vcf", "<d:getetag>\"1\"</d:getetag><card:address-data>BEGIN:VCARD"
+                + "</card:address-data>"));
+        item = people.original("a.vcf");
+        equal(item.tag + item.text, "\"1\"BEGIN:VCARD");
+        sent = script.last();
+        check(sent.startsWith("PROPFIND /dav/alex/people/a.vcf ") && sent.contains("Depth: 0")
+                && sent.contains("<card:address-data/>"), sent);
+
+        // Out of the trash bin: the right event of the right calendar, the one deleted last.
+        String own = "<nc:calendar-uri>home</nc:calendar-uri><nc:deleted-at>2026-12-2%d</nc:deleted-at>"
+                + "<c:calendar-data>" + DavXml.escape(text) + "</c:calendar-data>";
+        String trash = "/dav/alex/trashbin/objects/";
+        script.then(207, listed(trash + "1.ics", String.format(own, 1), trash + "2.ics", String.format(own, 3),
+                trash + "3.ics", String.format(own, 2), trash + "4.ics", String.format(own, 4).replace("home<", "work<"),
+                trash + "5.ics", String.format(own, 5).replace("UID:", "UID:another-")))
+                .then(201, "").then(207, listed("/dav/alex/home/a.ics", "<d:getetag>\"1\"</d:getetag><c:calendar-data>"
+                + DavXml.escape(text) + "</c:calendar-data>"));
+        String uid = mapper().toPhone(text).row("").string(Events.UID_2445);
+        check(events.undelete("a.ics", uid), "not restored");
+        equal(script.replies.size(), 0);
+        sent = script.requests.get(script.requests.size() - 2);
+        check(sent.startsWith("MOVE " + trash + "2.ics ") && sent.contains(
+                "\r\nDestination: https://cloud.example.com/dav/alex/trashbin/restore/file\r\n"), sent);
+        check(script.requests.get(script.requests.size() - 3).startsWith("REPORT " + trash + " "), "the trash bin");
+        // Not in there, no such thing, or it doesn't let go of it.
+        script.then(207, listed(trash + "5.ics", String.format(own, 5).replace("UID:", "UID:another-")));
+        check(!events.undelete("a.ics", uid), "another event restored");
+        for (int status : new int[]{404, 405, 500, 501}) {
+            script.then(status, "");
+            check(!events.undelete("a.ics", uid), "restored with " + status);
+            script.then(207, listed(trash + "1.ics", String.format(own, 1))).then(status, "");
+            check(!events.undelete("a.ics", uid), "moved with " + status);
+        }
+        script.then(503, "");
+        try {
+            events.undelete("a.ics", uid);
+            check(false, "restored during maintenance");
+        } catch (DavException e) {
+            equal(e.kind, DavException.TEMPORARY);
+        }
+        asked = script.requests.size();
+        check(!people.undelete("a.vcf", "") && !events.undelete("a.ics", ""), "nothing to look for");
+        equal(script.requests.size(), asked);
+
+        // In another calendar, by name or by ID.
+        script.then(207, listed("/dav/alex/work/a.ics", "<d:getetag>\"1\"</d:getetag><c:calendar-data>x</c:calendar-data>"));
+        check(events.elsewhere("a.ics", uid), "moved, name kept");
+        script.then(207, listed()).then(207, listed("/dav/alex/work/z.ics", "<d:getetag>\"1\"</d:getetag><c:calendar-data>"
+                + DavXml.escape(text) + "</c:calendar-data>"));
+        check(events.elsewhere("a.ics", uid), "moved under another name");
+        check(script.last().contains("<c:text-match collation=\"i;octet\">" + uid + "</c:text-match>"), script.last());
+        script.then(207, listed()).then(207, listed("/dav/alex/work/z.ics", "<d:getetag>\"1\"</d:getetag><c:calendar-data>"
+                + DavXml.escape(text.replace("UID:", "UID:another-")) + "</c:calendar-data>"));
+        check(!events.elsewhere("a.ics", uid), "another event with a similar ID");
+        for (int status : new int[]{403, 404, 500}) {
+            // Not as a list, not as a file, and not by its ID; or there is no such calendar any more.
+            for (int i = status == 404 ? 2 : 0; i < 3; i++) {
+                script.then(status, "");
+            }
+            check(!events.elsewhere("a.ics", uid), "out of reach");
+            equal(script.replies.size(), 0);
+        }
+        script.then(207, listed());
+        check(!people.elsewhere("a.vcf", "x"), "contacts have no ID to look for");
+        equal(script.replies.size(), 0);
+    }
+
     private static void expect(int kind, DavHttp http, URI uri) throws IOException {
         try {
             http.request("GET", uri, null, null, 100, true, true);
             check(false, "no error");
         } catch (DavException e) {
             equal(e.kind, kind);
-        }
-    }
-
-    // ------------------------------------------------------------ engine
-
-    /** Counts every step either side takes and can be cut off after any of them. */
-    private static final class Steps {
-        int left = Integer.MAX_VALUE;
-        int taken;
-
-        void step() throws IOException {
-            taken++;
-            if (left-- <= 0) {
-                throw new IOException("cut off");
-            }
-        }
-    }
-
-    private static final class FakeServer implements DavSyncEngine.Server {
-        final Map<String, String[]> items = new TreeMap<>();
-        final Set<String> damaged = new HashSet<>();
-        final Steps steps;
-        int version;
-        int fetched;
-
-        FakeServer(Steps steps) {
-            this.steps = steps;
-        }
-
-        String token() {
-            return "t" + version;
-        }
-
-        void put(String file, String text) {
-            items.put(file, new String[]{"\"" + ++version + "\"", text});
-        }
-
-        void delete(String file) {
-            version++;
-            items.remove(file);
-        }
-
-        @Override
-        public Map<String, String> tags(String uri, String kind) throws IOException {
-            steps.step();
-            Map<String, String> out = new LinkedHashMap<>();
-            for (Map.Entry<String, String[]> item : items.entrySet()) {
-                out.put(item.getKey(), item.getValue()[0]);
-            }
-            return out;
-        }
-
-        @Override
-        public int batchSize(String kind) {
-            return 3;
-        }
-
-        @Override
-        public Map<String, DavSyncEngine.Item> fetch(String uri, String kind, List<String> files) throws IOException {
-            steps.step();
-            Map<String, DavSyncEngine.Item> out = new LinkedHashMap<>();
-            for (String file : files) {
-                fetched++;
-                if (damaged.contains(file)) {
-                    out.put(file, DavSyncEngine.Item.damaged("broken"));
-                } else if (items.containsKey(file)) {
-                    out.put(file, new DavSyncEngine.Item(items.get(file)[0], items.get(file)[1]));
-                }
-            }
-            return out;
-        }
-    }
-
-    private static final class FakeStore implements DavSyncEngine.Store {
-        /** Tag and text; an edit on the phone changes the text and adds the file to {@link #dirty}. */
-        final Map<String, String[]> items = new TreeMap<>();
-        final Set<String> dirty = new HashSet<>();
-        final List<String> history = new ArrayList<>();
-        final Steps steps;
-        String state = "";
-        boolean historyFull;
-
-        FakeStore(Steps steps) {
-            this.steps = steps;
-        }
-
-        @Override
-        public DavSyncEngine.State state() throws IOException {
-            steps.step();
-            return DavSyncEngine.State.read(state);
-        }
-
-        @Override
-        public void saveState(DavSyncEngine.State next) throws IOException {
-            steps.step();
-            state = next.write();
-        }
-
-        @Override
-        public int undoLocalChanges() throws IOException {
-            int count = 0;
-            for (String file : new ArrayList<>(dirty)) {
-                steps.step();
-                history.add("not sent " + file);
-                items.get(file)[0] = "";
-                dirty.remove(file);
-                count++;
-            }
-            return count;
-        }
-
-        @Override
-        public Map<String, String> tags() throws IOException {
-            steps.step();
-            Map<String, String> out = new LinkedHashMap<>();
-            for (Map.Entry<String, String[]> item : items.entrySet()) {
-                out.put(item.getKey(), item.getValue()[0]);
-            }
-            return out;
-        }
-
-        @Override
-        public DavSyncEngine.Written write(String file, String tag, String text, boolean announce) throws IOException {
-            steps.step();
-            if (text.startsWith("group")) {
-                return new DavSyncEngine.Written(DavSyncEngine.Written.IGNORED, null);
-            }
-            if (dirty.contains(file)) {
-                return new DavSyncEngine.Written(DavSyncEngine.Written.BUSY, null);
-            }
-            String[] old = items.put(file, new String[]{tag, text});
-            if (announce) {
-                history.add("received " + file);
-            }
-            return new DavSyncEngine.Written(old == null ? DavSyncEngine.Written.NEW : old[1].equals(text)
-                    ? DavSyncEngine.Written.SAME : DavSyncEngine.Written.CHANGED,
-                    text.contains("odd") ? Arrays.asList("A", "B") : null);
-        }
-
-        @Override
-        public boolean remove(String file) throws IOException {
-            steps.step();
-            if (historyFull || dirty.contains(file)) {
-                return false;
-            }
-            history.add("removed " + file);
-            items.remove(file);
-            return true;
-        }
-    }
-
-    private static final class World implements DavSyncEngine.Progress {
-        final Steps steps = new Steps();
-        final FakeServer server = new FakeServer(steps);
-        final FakeStore store = new FakeStore(steps);
-        long now = 1_000_000_000_000L;
-        Set<String> approved = new HashSet<>();
-
-        DavSyncEngine.Result sync() throws IOException {
-            return new DavSyncEngine(server, store, this).run("https://cloud.example.com/dav/cal/", "calendar",
-                    server.token(), 1, approved, now);
-        }
-
-        void same(String when) {
-            Map<String, String> left = new TreeMap<>();
-            Map<String, String> right = new TreeMap<>();
-            for (Map.Entry<String, String[]> item : server.items.entrySet()) {
-                left.put(item.getKey(), Arrays.toString(item.getValue()));
-            }
-            for (Map.Entry<String, String[]> item : store.items.entrySet()) {
-                right.put(item.getKey(), Arrays.toString(item.getValue()));
-            }
-            check(left.equals(right), when + "\nserver " + left + "\nphone  " + right);
-        }
-
-        @Override
-        public void onProgress(int done, int total) {
-        }
-
-        @Override
-        public boolean stopped() {
-            return false;
-        }
-    }
-
-    private static void engine() throws Exception {
-        World world = new World();
-        for (int i = 0; i < 40; i++) {
-            world.server.put("e" + i, "text " + i);
-        }
-        world.server.put("odd", "odd one");
-        world.server.put("group", "group card");
-        world.server.put("broken", "x");
-        world.server.damaged.add("broken");
-        DavSyncEngine.Result result = world.sync();
-        equal(result.added, 41);
-        equal(result.unusable, 1);
-        equal(world.store.history.size(), 0);
-        equal(DavSyncEngine.State.read(world.store.state).problems.toString(), "{odd=A, B}");
-
-        // Nothing new: nothing is asked, and unusable items aren't fetched again.
-        int fetched = world.server.fetched;
-        check(world.sync().unchanged, "compared for nothing");
-        world.now += DavSyncEngine.COMPARE_AGAIN_MILLIS;
-        check(!world.sync().unchanged, "not compared after a week");
-        equal(world.server.fetched, fetched);
-        world.now -= 2 * DavSyncEngine.COMPARE_AGAIN_MILLIS;
-        check(!world.sync().unchanged, "trusted a comparison from the future");
-
-        // A change, a deletion and an edit on the phone.
-        world.server.put("e1", "new text");
-        world.server.delete("e2");
-        world.store.items.get("e3")[1] = "edited here";
-        world.store.dirty.add("e3");
-        result = world.sync();
-        equal(result.changed, 2);
-        equal(result.removed, 1);
-        equal(result.undone, 1);
-        equal(world.store.items.get("e3")[1], "text 3");
-        check(world.store.history.contains("not sent e3") && world.store.history.contains("removed e2"), "history");
-
-        // Far fewer items all of a sudden: nothing goes without the user's word.
-        for (int i = 10; i < 30; i++) {
-            world.server.delete("e" + i);
-        }
-        result = world.sync();
-        equal(result.removed, 0);
-        equal(result.held.size(), 20);
-        check(world.store.items.containsKey("e20"), "removed without asking");
-        check(world.sync().unchanged, "asked the server again");
-        world.approved = new HashSet<>(result.held);
-        result = world.sync();
-        equal(result.removed, 20);
-        equal(result.held.size(), 0);
-        equal(world.store.items.size(), 20);
-        world.approved = new HashSet<>();
-
-        // Ten may go, and so may more when they are a small part.
-        for (int i = 30; i < 40; i++) {
-            world.server.delete("e" + i);
-        }
-        equal(world.sync().removed, 10);
-
-        // No room for a copy in History: the item stays, and the next run tries again.
-        world.server.delete("e9");
-        world.store.historyFull = true;
-        result = world.sync();
-        equal(result.removed, 0);
-        equal(result.left, 1);
-        world.store.historyFull = false;
-        equal(world.sync().removed, 1);
-
-        // A new translation fetches everything again, quietly.
-        int before = world.store.history.size();
-        fetched = world.server.fetched;
-        new DavSyncEngine(world.server, world.store, world).run("u", "calendar", world.server.token(), 2,
-                world.approved, world.now);
-        equal(world.server.fetched - fetched, world.server.items.size());
-        equal(world.store.history.size(), before);
-    }
-
-    /** Cut off after every single step in turn, with and without an edit in between, then repeated. */
-    private static void interruptions() throws Exception {
-        for (int edit = 0; edit < 2; edit++) {
-            for (int cut = 0; ; cut++) {
-                World world = new World();
-                for (int i = 0; i < 8; i++) {
-                    world.server.put("e" + i, "text " + i);
-                }
-                world.sync();
-                world.server.put("e1", "changed");
-                world.server.put("new", "new");
-                world.server.delete("e2");
-                world.store.items.get("e4")[1] = "edited here";
-                world.store.dirty.add("e4");
-                world.steps.left = cut;
-                boolean finished = false;
-                try {
-                    world.sync();
-                    finished = true;
-                } catch (IOException expected) {
-                    checks++;
-                }
-                world.steps.left = Integer.MAX_VALUE;
-                if (edit == 1) {
-                    world.store.items.get("e5")[1] = "edited later";
-                    world.store.dirty.add("e5");
-                }
-                world.sync();
-                world.same("cut off after step " + cut);
-                if (finished) {
-                    break;
-                }
-            }
-        }
-        // A first download carries on where it stopped.
-        World world = new World();
-        for (int i = 0; i < 30; i++) {
-            world.server.put("e" + i, "text");
-        }
-        world.steps.left = 25;
-        try {
-            world.sync();
-            check(false, "not cut off");
-        } catch (IOException expected) {
-            checks++;
-        }
-        int had = world.store.items.size();
-        check(had > 10, "nothing arrived");
-        world.steps.left = Integer.MAX_VALUE;
-        world.server.fetched = 0;
-        world.sync();
-        equal(world.server.fetched, 30 - had);
-        equal(world.store.history.size(), 0);
-        world.same("after the first download");
-    }
-
-    private static void randomChanges() throws Exception {
-        Random random = new Random(42);
-        World world = new World();
-        int next = 0;
-        for (int round = 0; round < 5000; round++) {
-            for (int i = random.nextInt(4); i > 0; i--) {
-                List<String> files = new ArrayList<>(world.server.items.keySet());
-                int what = random.nextInt(10);
-                if (what < 5 || files.isEmpty()) {
-                    world.server.put("e" + next++, "text " + random.nextInt(50));
-                } else if (what < 8) {
-                    world.server.put(files.get(random.nextInt(files.size())), "text " + random.nextInt(50));
-                } else {
-                    world.server.delete(files.get(random.nextInt(files.size())));
-                    if (files.size() > 60) {
-                        world.server.delete(files.get(random.nextInt(files.size())));
-                    }
-                }
-            }
-            List<String> local = new ArrayList<>(world.store.items.keySet());
-            if (!local.isEmpty() && random.nextInt(3) == 0) {
-                String file = local.get(random.nextInt(local.size()));
-                world.store.items.get(file)[1] = "edited " + round;
-                world.store.dirty.add(file);
-            }
-            world.steps.left = random.nextInt(3) == 0 ? random.nextInt(12) : Integer.MAX_VALUE;
-            world.now += 60_000;
-            try {
-                DavSyncEngine.Result result = world.sync();
-                if (!result.held.isEmpty()) {
-                    world.approved.addAll(result.held);
-                    world.sync();
-                    world.approved.clear();
-                }
-                world.steps.left = Integer.MAX_VALUE;
-                world.same("round " + round);
-            } catch (IOException expected) {
-                checks++;
-            }
         }
     }
 }

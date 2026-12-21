@@ -12,10 +12,11 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Asks a CalDAV and CardDAV server what it has. This version only ever reads: there is no request
- * in here that could change anything on the server.
+ * Asks a CalDAV and CardDAV server what it has, and tells it about changes. Whatever changes
+ * something there names the version it is meant for, so it can never overwrite anybody's work
+ * unseen, and is never sent on to another address.
  */
-final class DavClient implements DavSyncEngine.Server, Closeable {
+final class DavClient implements Closeable {
     static final String KIND_CALENDAR = "calendar";
     static final String KIND_CONTACTS = "contacts";
     private static final int EVENTS_PER_REQUEST = 50;
@@ -281,8 +282,56 @@ final class DavClient implements DavSyncEngine.Server, Closeable {
     //  Items
     // ------------------------------------------------------------
 
-    @Override
-    public Map<String, String> tags(String uri, String kind) throws IOException {
+    /**
+     * One calendar or address book, as the sync sees it.
+     *
+     * @param others the account's other ones of the same kind, where an item may have been moved to
+     */
+    DavSyncEngine.Server collection(final String uri, final String kind, final List<String> others) {
+        return new DavSyncEngine.Server() {
+            @Override
+            public Map<String, String> tags() throws IOException {
+                return DavClient.this.tags(uri, kind);
+            }
+
+            @Override
+            public int batchSize() {
+                return DavClient.this.batchSize(kind);
+            }
+
+            @Override
+            public Map<String, DavSyncEngine.Item> fetch(List<String> files) throws IOException {
+                return DavClient.this.fetch(uri, kind, files);
+            }
+
+            @Override
+            public DavSyncEngine.Item original(String file) throws IOException {
+                return DavClient.this.original(uri, kind, file);
+            }
+
+            @Override
+            public DavSyncEngine.Answer save(String file, String tag, String text) throws IOException {
+                return DavClient.this.save(uri, kind, file, tag, text);
+            }
+
+            @Override
+            public DavSyncEngine.Answer delete(String file, String tag) throws IOException {
+                return DavClient.this.delete(uri, file, tag);
+            }
+
+            @Override
+            public boolean undelete(String file, String uid) throws IOException {
+                return KIND_CALENDAR.equals(kind) && DavClient.this.undelete(uri, file, uid);
+            }
+
+            @Override
+            public boolean elsewhere(String file, String uid) throws IOException {
+                return DavClient.this.elsewhere(others, kind, file, uid);
+            }
+        };
+    }
+
+    Map<String, String> tags(String uri, String kind) throws IOException {
         URI collection = URI.create(uri);
         String what = KIND_CALENDAR.equals(kind) ? "Listing the events" : "Listing the contacts";
         List<DavXml.Entry> entries;
@@ -317,19 +366,17 @@ final class DavClient implements DavSyncEngine.Server, Closeable {
         return out;
     }
 
-    @Override
-    public int batchSize(String kind) {
+    int batchSize(String kind) {
         return KIND_CALENDAR.equals(kind) ? EVENTS_PER_REQUEST : CONTACTS_PER_REQUEST;
     }
 
-    @Override
-    public Map<String, DavSyncEngine.Item> fetch(String uri, String kind, List<String> files) throws IOException {
+    Map<String, DavSyncEngine.Item> fetch(String uri, String kind, List<String> files) throws IOException {
         URI collection = URI.create(uri);
         boolean calendar = KIND_CALENDAR.equals(kind);
         if (!calendar && storedOriginals) {
             Map<String, DavSyncEngine.Item> out = new LinkedHashMap<>();
             for (String file : files) {
-                DavSyncEngine.Item item = storedContact(collection, file);
+                DavSyncEngine.Item item = storedContact(collection, file, false);
                 if (!storedOriginals) {
                     break;
                 }
@@ -363,7 +410,7 @@ final class DavClient implements DavSyncEngine.Server, Closeable {
      * A contact as it was stored. Nextcloud converts contacts when they are fetched in the usual
      * way, which changes or drops details while keeping the version tag of the original.
      */
-    private DavSyncEngine.Item storedContact(URI collection, String file) throws IOException {
+    private DavSyncEngine.Item storedContact(URI collection, String file, boolean patient) throws IOException {
         String body = "<d:propfind" + NAMESPACES + "><d:prop><d:getetag/><card:address-data/></d:prop></d:propfind>";
         try {
             for (DavXml.Entry entry : propfind(DavUrl.child(collection, file), 0, body, "Fetching a contact")) {
@@ -381,7 +428,7 @@ final class DavClient implements DavSyncEngine.Server, Closeable {
             if (!onlyThisItem(e)) {
                 throw e;
             }
-            return raw(collection, file, "text/vcard");
+            return raw(collection, file, "text/vcard", patient);
         }
     }
 
@@ -416,12 +463,17 @@ final class DavClient implements DavSyncEngine.Server, Closeable {
             if (!onlyThisItem(e)) {
                 throw e;
             }
-            return raw(collection, file, calendar ? "text/calendar" : "text/vcard");
+            return raw(collection, file, calendar ? "text/calendar" : "text/vcard", false);
         }
     }
 
-    /** The plain file, for items the server can't wrap into a list. */
-    private DavSyncEngine.Item raw(URI collection, String file, String type) throws IOException {
+    /**
+     * The plain file, for items the server can't wrap into a list.
+     *
+     * @param patient whether a server error is passed on, to try again later, instead of counting as
+     *                damage to the item
+     */
+    private DavSyncEngine.Item raw(URI collection, String file, String type, boolean patient) throws IOException {
         DavHttp.Response response;
         try {
             response = http.request("GET", DavUrl.child(collection, file), DavHttp.headers("Accept", type),
@@ -443,10 +495,204 @@ final class DavClient implements DavSyncEngine.Server, Closeable {
         if (error.kind == DavException.NOT_FOUND) {
             return null;
         }
-        if (response.status == 401 || response.status == 429 || response.status == 503) {
+        if (response.status == 401 || response.status == 429 || response.status == 503
+                || patient && error.kind == DavException.TEMPORARY) {
             throw error;
         }
         return DavSyncEngine.Item.damaged("the server answers " + response.status);
+    }
+
+    // ------------------------------------------------------------
+    //  Changing things
+    // ------------------------------------------------------------
+
+    /**
+     * The text of an item exactly as the server stores it, for changing it, with a version tag that
+     * belongs to this very text. Null only when the server's list doesn't have it, either: a file
+     * that can't be read may merely be out of reach.
+     */
+    DavSyncEngine.Item original(String uri, String kind, String file) throws IOException {
+        URI collection = URI.create(uri);
+        boolean calendar = KIND_CALENDAR.equals(kind);
+        DavSyncEngine.Item item = !calendar && storedOriginals ? storedContact(collection, file, true) : null;
+        if (item == null) {
+            item = raw(collection, file, calendar ? "text/calendar" : "text/vcard", true);
+        }
+        if (item != null && (!item.damage.isEmpty() || !strong(item.tag).isEmpty())) {
+            return item;
+        }
+        item = single(collection, calendar, file);
+        return item == null || !item.damage.isEmpty() ? item
+                : new DavSyncEngine.Item(strong(item.tag), item.text);
+    }
+
+    /** A tag that stands for one exact text. The other sort, marked as weak, can't protect anything. */
+    private static String strong(String tag) {
+        return tag.startsWith("\"") ? tag : "";
+    }
+
+    DavSyncEngine.Answer save(String uri, String kind, String file, String tag, String text) throws IOException {
+        String type = KIND_CALENDAR.equals(kind) ? "text/calendar; charset=utf-8" : "text/vcard; charset=utf-8";
+        Map<String, String> headers = tag.isEmpty() ? DavHttp.headers("Content-Type", type, "If-None-Match", "*")
+                : DavHttp.headers("Content-Type", type, "If-Match", tag);
+        // The standard wants lines to end like this, whatever the text looked like on its way here.
+        String lines = text.replace("\r\n", "\n").replace('\r', '\n').replace("\n", "\r\n");
+        DavHttp.Response response = http.request("PUT", DavUrl.child(URI.create(uri), file), headers, lines,
+                DavHttp.MAX_ITEM_BYTES, false, false);
+        return answer(response, strong(response.header("etag")), "Saving a change");
+    }
+
+    DavSyncEngine.Answer delete(String uri, String file, String tag) throws IOException {
+        if (tag.isEmpty()) {
+            return new DavSyncEngine.Answer(DavSyncEngine.Answer.REFUSED, "");
+        }
+        return answer(http.request("DELETE", DavUrl.child(URI.create(uri), file), DavHttp.headers("If-Match", tag),
+                null, DavHttp.MAX_ITEM_BYTES, false, false), "", "Deleting");
+    }
+
+    private static DavSyncEngine.Answer answer(DavHttp.Response response, String tag, String what)
+            throws DavException {
+        int status = response.status;
+        if (status >= 200 && status < 300 && status != 207) {
+            return new DavSyncEngine.Answer(DavSyncEngine.Answer.DONE, tag);
+        }
+        // Nextcloud says "not found" to somebody who may read an item but not change it, so a closer
+        // look is needed either way.
+        if (status == 404 || status == 409 || status == 410 || status == 412 || status == 207) {
+            return new DavSyncEngine.Answer(DavSyncEngine.Answer.CHANGED, "");
+        }
+        DavException error = DavException.forStatus(status, what);
+        if (status != 501 && (error.kind == DavException.SIGN_IN || error.kind == DavException.TEMPORARY)) {
+            throw error;
+        }
+        return new DavSyncEngine.Answer(DavSyncEngine.Answer.REFUSED, "");
+    }
+
+    // What has become of an item that was to go to another collection.
+    static final int MOVED = 0;
+    /** It is neither here nor there. */
+    static final int GONE = 1;
+    /** The server doesn't move it, for whatever reason. */
+    static final int NOT_MOVED = 2;
+
+    /**
+     * Moves an item into another collection as it is, under the same name. Never over another item.
+     * Moved also when an earlier attempt got it there.
+     */
+    int move(String from, String file, String to, boolean calendar) throws IOException {
+        URI target = DavUrl.child(URI.create(to), file);
+        DavHttp.Response response = http.request("MOVE", DavUrl.child(URI.create(from), file),
+                DavHttp.headers("Destination", target.toString(), "Overwrite", "F"), null, DavHttp.MAX_ITEM_BYTES,
+                false, false);
+        int status = response.status;
+        if (status == 201 || status == 204) {
+            return MOVED;
+        }
+        if (status == 401 || status == 408 || status == 423 || status == 429 || status == 503) {
+            throw DavException.forStatus(status, "Moving to another calendar");
+        }
+        // An earlier attempt may have got there, although the answer was lost. The server then says
+        // "not found" for the item, or that the name is taken there.
+        if (single(URI.create(from), calendar, file) != null) {
+            return NOT_MOVED;
+        }
+        return single(URI.create(to), calendar, file) != null ? MOVED : GONE;
+    }
+
+    /**
+     * Takes an event out of Nextcloud's trash bin. It comes back as it was, under its old name. False
+     * when there is no trash bin or the event isn't in it, as with calendars of somebody else.
+     */
+    private boolean undelete(String uri, String file, String uid) throws IOException {
+        if (uid.isEmpty()) {
+            return false;
+        }
+        URI collection = URI.create(uri);
+        String path = collection.getRawPath().replaceAll("/+$", "");
+        URI trash = DavUrl.resolve(collection, path.substring(0, path.lastIndexOf('/') + 1) + "trashbin/");
+        String calendar = path.substring(path.lastIndexOf('/') + 1);
+        URI found = null;
+        String newest = "";
+        try {
+            for (DavXml.Entry entry : report(DavUrl.child(trash, "objects/"), 1, "<c:calendar-query" + NAMESPACES
+                    + "><d:prop><d:getetag/><nc:calendar-uri/><nc:deleted-at/><c:calendar-data/></d:prop><c:filter>"
+                    + "<c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VEVENT\"/></c:comp-filter>"
+                    + "</c:filter></c:calendar-query>", "Looking into the trash bin")) {
+                String deleted = entry.text(DavXml.name(DavXml.NEXTCLOUD, "deleted-at"));
+                if (entry.text(DavXml.name(DavXml.NEXTCLOUD, "calendar-uri")).equals(calendar)
+                        && holds(entry, uid) && deleted.compareTo(newest) >= 0) {
+                    found = entry.uri;
+                    newest = deleted;
+                }
+            }
+            if (found == null) {
+                return false;
+            }
+            DavHttp.Response response = http.request("MOVE", found, DavHttp.headers("Destination",
+                    DavUrl.child(trash, "restore/file").toString()), null, DavHttp.MAX_ITEM_BYTES, false, false);
+            if (response.status == 401 || response.status == 429 || response.status == 503) {
+                throw DavException.forStatus(response.status, "Restoring from the trash bin");
+            }
+            return response.status < 300 && single(collection, true, file) != null;
+        } catch (DavException e) {
+            if (onlyThisPlace(e)) {
+                return false;
+            }
+            throw e;
+        }
+    }
+
+    private boolean elsewhere(List<String> others, String kind, String file, String uid) throws IOException {
+        boolean calendar = KIND_CALENDAR.equals(kind);
+        for (String other : others) {
+            URI collection = URI.create(other);
+            try {
+                DavSyncEngine.Item same = single(collection, calendar, file);
+                if (same != null && same.damage.isEmpty()) {
+                    return true;
+                }
+                if (calendar && !uid.isEmpty()) {
+                    for (DavXml.Entry entry : report(collection, 1, "<c:calendar-query" + NAMESPACES
+                            + "><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter>"
+                            + "<c:comp-filter name=\"VCALENDAR\"><c:comp-filter name=\"VEVENT\">"
+                            + "<c:prop-filter name=\"UID\"><c:text-match collation=\"i;octet\">"
+                            + DavXml.escape(uid) + "</c:text-match></c:prop-filter></c:comp-filter>"
+                            + "</c:comp-filter></c:filter></c:calendar-query>", "Looking for a moved event")) {
+                        if (holds(entry, uid)) {
+                            return true;
+                        }
+                    }
+                }
+            } catch (DavException e) {
+                if (!onlyThisPlace(e)) {
+                    throw e;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Whether it is the event with this ID. Servers also find those that merely contain it. */
+    private static boolean holds(DavXml.Entry entry, String uid) {
+        DavXml.Node data = entry.found.get(CALENDAR_DATA);
+        try {
+            for (ContentLines.Block event : ContentLines.parse(data == null ? "" : data.text, "VCALENDAR")
+                    .root.blocks("VEVENT")) {
+                ContentLines.Line line = event.line("UID");
+                if (line != null && line.text().trim().equals(uid)) {
+                    return true;
+                }
+            }
+        } catch (ContentLines.DamagedException ignored) {
+            // Then it isn't the one that was read without trouble before.
+        }
+        return false;
+    }
+
+    /** Whether a failure only means that there is nothing to be found in this place. */
+    private static boolean onlyThisPlace(DavException e) {
+        return e.kind != DavException.SIGN_IN && e.status != 0 && e.status != 429 && e.status != 503
+                || e.kind == DavException.TOO_LARGE;
     }
 
     /** Whether a failure says something about the item asked for, and not about the server. */

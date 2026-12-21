@@ -4,14 +4,16 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * A short check value per kind of detail (title, time, phone numbers and so on) of one event or
- * contact. Comparing two of them tells which details changed without keeping the details.
+ * A short check value per detail (title, time, phone numbers and so on) of one event or contact.
+ * Comparing two of them tells which details changed without keeping the details.
  *
- * <p>Written as "1;title=3fa9c2d1;time=..." where the first part is the mapping version: values
+ * <p>Written as "2;title=3fa9c2d1;time=..." where the first part is the mapping version: values
  * from another version can't be compared.
  */
 final class Fingerprint {
@@ -31,9 +33,36 @@ final class Fingerprint {
         return value == null ? "" : value;
     }
 
-    /** Takes a part over from another one, as it is. */
+    boolean has(String group) {
+        return parts.containsKey(group);
+    }
+
+    Set<String> groups() {
+        return parts.keySet();
+    }
+
+    /** Takes a part over from another one as it is there, which may be not at all. */
     void copy(String group, Fingerprint from) {
-        parts.put(group, from.part(group));
+        if (from.has(group)) {
+            parts.put(group, from.part(group));
+        } else {
+            parts.remove(group);
+        }
+    }
+
+    /** Puts in a check value made earlier; "" stands for "not there". */
+    void set(String group, String part) {
+        if (part.isEmpty()) {
+            parts.remove(group);
+        } else {
+            parts.put(group, part);
+        }
+    }
+
+    Fingerprint copy() {
+        Fingerprint out = new Fingerprint(version);
+        out.parts.putAll(parts);
+        return out;
     }
 
     /** Forgets a part: nothing is known about it any more, so it no longer counts as different. */
@@ -59,15 +88,22 @@ final class Fingerprint {
         return out;
     }
 
-    /** The groups in which two differ, or null when they can't be compared. */
+    /** Whether both say something, and say it about the same version of the translation. */
+    boolean comparable(Fingerprint other) {
+        return version == other.version && !parts.isEmpty() && !other.parts.isEmpty();
+    }
+
+    /** The groups in which two differ, those only one of them has included. Null when they can't be compared. */
     List<String> differences(Fingerprint other) {
-        if (version != other.version || parts.isEmpty() || other.parts.isEmpty()) {
+        if (!comparable(other)) {
             return null;
         }
+        Set<String> names = new LinkedHashSet<>(parts.keySet());
+        names.addAll(other.parts.keySet());
         List<String> out = new ArrayList<>();
-        for (Map.Entry<String, String> part : parts.entrySet()) {
-            if (!part.getValue().equals(other.part(part.getKey()))) {
-                out.add(part.getKey());
+        for (String name : names) {
+            if (!part(name).equals(other.part(name))) {
+                out.add(name);
             }
         }
         return out;

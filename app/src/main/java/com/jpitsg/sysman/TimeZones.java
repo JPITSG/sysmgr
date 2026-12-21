@@ -7,8 +7,12 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.temporal.TemporalAdjusters;
+import java.time.zone.ZoneOffsetTransition;
+import java.time.zone.ZoneRules;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -16,7 +20,8 @@ import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * Turns the time zone names found in calendar files into ones Android knows.
+ * Turns the time zone names found in calendar files into ones Android knows, and writes the
+ * definitions a file needs for zones that come from the phone.
  *
  * <p>Most files use the standard names. Outlook uses its own, some programs put a path in front of
  * the standard one, and some make names up. For those, the definition inside the file decides: a
@@ -330,7 +335,25 @@ final class TimeZones {
             LocalDateTime day = near.toLocalDate().withDayOfYear(1).atTime(12, 0);
             for (int i = 0; i < 366 + 365; i += 3) {
                 samples.add(day.plusDays(i));
-                offsets.add(offsetAt(samples.get(i / 3)));
+            }
+            // Some countries change their clocks only a day or two apart from each other.
+            for (Part part : parts) {
+                List<LocalDate> onsets = new ArrayList<>();
+                for (LocalDateTime date : part.dates) {
+                    onsets.add(date.toLocalDate());
+                }
+                for (int year = near.getYear(); part.yearly != null && year <= near.getYear() + 1; year++) {
+                    onsets.add(dayIn(part, year));
+                }
+                for (LocalDate onset : onsets) {
+                    if (onset != null && onset.getYear() >= near.getYear() && onset.getYear() <= near.getYear() + 1) {
+                        samples.add(onset.atTime(12, 0));
+                        samples.add(onset.minusDays(1).atTime(12, 0));
+                    }
+                }
+            }
+            for (LocalDateTime sample : samples) {
+                offsets.add(offsetAt(sample));
             }
             if (fits(phoneZone, samples, offsets)) {
                 return phoneZone;
@@ -374,6 +397,138 @@ final class TimeZones {
             return sign * (Integer.parseInt(text.substring(0, 2)) * 3600
                     + Integer.parseInt(text.substring(2, 4)) * 60 + seconds);
         }
+    }
+
+    // ------------------------------------------------------------
+    //  Writing
+    // ------------------------------------------------------------
+
+    /**
+     * The definition of a zone for everything from {@code from} on. Whoever reads a calendar file
+     * is meant to find the rules of its zones inside.
+     */
+    static ContentLines.Block definition(String id, ZoneId zone, LocalDateTime from) {
+        ContentLines.Block out = ContentLines.Block.create("VTIMEZONE");
+        out.add("", "TZID", ContentLines.escape(id));
+        ZoneRules rules = zone.getRules();
+        Instant start = from.minusDays(2).toInstant(ZoneOffset.UTC);
+        List<ZoneOffsetTransition> changes = new ArrayList<>();
+        ZoneOffsetTransition change = rules.previousTransition(start);
+        int until = Math.max(from.getYear() + 30, 2060);
+        for (ZoneOffsetTransition next = rules.nextTransition(start);
+                next != null && next.getDateTimeBefore().getYear() <= until;
+                next = rules.nextTransition(next.getInstant())) {
+            changes.add(next);
+        }
+        if (change != null && !changes.isEmpty()) {
+            changes.add(0, change);
+        } else {
+            // Nothing changes any more, or nothing ever did before: one offset since forever.
+            int offset = rules.getOffset(start).getTotalSeconds();
+            out.add(observance(false, offset, offset, Arrays.asList(LocalDateTime.of(
+                    Math.min(1970, from.getYear() - 1), 1, 1, 0, 0)), null));
+        }
+        // Summer and winter time each have their own days; a country that changed its mind has more.
+        Map<String, List<ZoneOffsetTransition>> kinds = new LinkedHashMap<>();
+        for (ZoneOffsetTransition one : changes) {
+            String kind = one.getOffsetBefore() + ">" + one.getOffsetAfter();
+            List<ZoneOffsetTransition> same = kinds.get(kind);
+            if (same == null) {
+                kinds.put(kind, same = new ArrayList<>());
+            }
+            same.add(one);
+        }
+        for (List<ZoneOffsetTransition> kind : kinds.values()) {
+            List<LocalDateTime> onsets = new ArrayList<>();
+            for (ZoneOffsetTransition one : kind) {
+                onsets.add(one.getDateTimeBefore());
+            }
+            int regular = 0;
+            String rule = null;
+            while (rule == null && onsets.size() - regular >= 5) {
+                rule = yearly(onsets.subList(regular, onsets.size()));
+                regular += rule == null ? 1 : 0;
+            }
+            if (rule == null) {
+                regular = onsets.size();
+            }
+            ZoneOffsetTransition first = kind.get(0);
+            boolean summer = rules.isDaylightSavings(first.getInstant());
+            int before = first.getOffsetBefore().getTotalSeconds();
+            int after = first.getOffsetAfter().getTotalSeconds();
+            if (regular > 0) {
+                out.add(observance(summer, before, after, onsets.subList(0, regular), null));
+            }
+            if (rule != null) {
+                out.add(observance(summer, before, after, onsets.subList(regular, regular + 1), rule));
+            }
+        }
+        return out;
+    }
+
+    private static ContentLines.Block observance(boolean summer, int before, int after, List<LocalDateTime> onsets,
+                                                 String rule) {
+        ContentLines.Block out = ContentLines.Block.create(summer ? "DAYLIGHT" : "STANDARD");
+        out.add("", "DTSTART", text(onsets.get(0)));
+        out.add("", "TZOFFSETFROM", offsetText(before));
+        out.add("", "TZOFFSETTO", offsetText(after));
+        if (rule != null) {
+            out.add("", "RRULE", rule);
+        }
+        StringBuilder more = new StringBuilder();
+        for (LocalDateTime onset : onsets.subList(1, onsets.size())) {
+            more.append(more.length() == 0 ? "" : ",").append(text(onset));
+        }
+        if (more.length() > 0) {
+            out.add("", "RDATE", more.toString());
+        }
+        return out;
+    }
+
+    /** The yearly rule behind a row of days, such as "last Sunday in March", or null when there is none. */
+    private static String yearly(List<LocalDateTime> onsets) {
+        LocalDateTime first = onsets.get(0);
+        int earliest = 31;
+        int latest = 1;
+        boolean last = true;
+        for (int i = 0; i < onsets.size(); i++) {
+            LocalDateTime onset = onsets.get(i);
+            if (onset.getYear() != first.getYear() + i || onset.getMonth() != first.getMonth()
+                    || onset.getDayOfWeek() != first.getDayOfWeek()
+                    || !onset.toLocalTime().equals(first.toLocalTime())) {
+                return null;
+            }
+            earliest = Math.min(earliest, onset.getDayOfMonth());
+            latest = Math.max(latest, onset.getDayOfMonth());
+            last &= onset.getDayOfMonth() > onset.toLocalDate().lengthOfMonth() - 7;
+        }
+        if (latest - earliest > 6) {
+            return null;
+        }
+        String day = first.getDayOfWeek().name().substring(0, 2);
+        String rule = "FREQ=YEARLY;BYMONTH=" + first.getMonthValue();
+        if (last) {
+            return rule + ";BYDAY=-1" + day;
+        }
+        if ((earliest - 1) / 7 == (latest - 1) / 7) {
+            return rule + ";BYDAY=" + ((earliest - 1) / 7 + 1) + day;
+        }
+        StringBuilder days = new StringBuilder();
+        for (int i = earliest; i <= latest; i++) {
+            days.append(days.length() == 0 ? "" : ",").append(i);
+        }
+        return rule + ";BYMONTHDAY=" + days + ";BYDAY=" + day;
+    }
+
+    private static String text(LocalDateTime time) {
+        return String.format(Locale.US, "%04d%02d%02dT%02d%02d%02d", time.getYear(), time.getMonthValue(),
+                time.getDayOfMonth(), time.getHour(), time.getMinute(), time.getSecond());
+    }
+
+    private static String offsetText(int seconds) {
+        int size = Math.abs(seconds);
+        return String.format(Locale.US, size % 60 == 0 ? "%c%02d%02d" : "%c%02d%02d%02d", seconds < 0 ? '-' : '+',
+                size / 3600, size / 60 % 60, size % 60);
     }
 
     /** Milliseconds since 1970 for a local time in a zone, as Android stores times. */

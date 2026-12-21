@@ -88,22 +88,31 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
   the attached picture, which opens in the same viewer).
 - **Calendar & Contacts** — keeps calendars and address books from a CalDAV and
   CardDAV server on the phone, where every calendar, phone and messaging app can
-  use them. Nextcloud signs in through the browser and gives the app a password
-  of its own; any other server takes an address, a username and a password. Only
-  encrypted connections are used. Several accounts, shared calendars and several
-  address books work side by side, each with its own switch.
-  - **This version only receives.** Calendars appear read-only, nothing is ever
-    written to the server, and a change made on the phone is put back with a note
-    in the History. Reminders you set on the phone are the exception: they stay.
+  use them, and brings what you add, change and delete there to the server.
+  Nextcloud signs in through the browser and gives the app a password of its own;
+  any other server takes an address, a username and a password. Only encrypted
+  connections are used. Several accounts, shared calendars and several address
+  books work side by side, each with its own switch.
   - Repeating events with moved or cancelled occurrences, guests, time zones,
-    contact photos, groups and custom labels come across. A **self-check**
-    works out, for every item, what would be written back after an edit, and
-    lists anything that would get lost on the way.
-  - If the server suddenly lists far fewer events or contacts, they stay on the
-    phone and a notification asks what to do with them. Whatever is removed is
-    kept in the History for 30 days.
-  - Android schedules the syncs (every 15 minutes to once a day, optionally only
-    on Wi-Fi), so nothing runs in between.
+    contact photos, groups and custom labels go both ways. Only what you changed
+    is replaced in the server's copy, so details the phone knows nothing about
+    stay there. A **self-check** works out, for every item that arrives, what
+    would be written back after an edit, and lists anything that would get lost.
+  - Changes made on both sides are combined. Where both changed the same detail,
+    the phone shows the server's version and a notification asks which one stays.
+  - A save or a deletion only goes through while the server still has the version
+    the phone has seen. Many deletions at once wait for your OK, whichever side
+    they come from.
+  - An event moved to another calendar on the phone is moved on the server as it
+    is. Where the server doesn't move it, it is deleted in the one calendar and
+    made anew in the other, unless it has guests. An event that can't go along,
+    for example out of a calendar you may only look at, goes back and History says
+    why.
+  - The History keeps what was replaced or deleted for 30 days, with a button to
+    restore it, to undo a change or to use your own version after all. It also
+    says what couldn't be saved, for example in a calendar you may only look at.
+  - Android schedules the syncs: every 15 minutes to once a day, and shortly after
+    a change on the phone, optionally only on Wi-Fi. Nothing runs in between.
 - **Reboot automation** — uses an Accessibility service to open the power menu
   and trigger a reboot (gesture + optional PIN), locally or remotely.
 - **Scheduled volume / DND rules** — set media/ring/notification/alarm volumes
@@ -133,7 +142,8 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
 - **Full backup/restore over Remote Link** — one compressed `tar.gz` preserves
   all app preferences, credentials, notification history and images, the app
   log, queued notification backups, and the complete OpenVPN profile. Synced
-  calendars and contacts aren't included: they are downloaded again.
+  calendars and contacts aren't included: they are downloaded again. The app
+  says so first if some of your changes to them haven't reached the server yet.
 - **Remote Link quality tests** — measure average round-trip latency over a
   10-second sample window with live results, then measure both directions with
   live byte progress during a sequential exact 1 MiB upload to sysmgrd and

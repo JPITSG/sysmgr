@@ -216,8 +216,9 @@ final class DavHttp implements Closeable {
     private Response exchange(String method, URI uri, Map<String, String> headers, String body,
                               int maxBytes, boolean compress, String authorization) throws IOException {
         byte[] payload = body == null ? null : body.getBytes(StandardCharsets.UTF_8);
-        boolean repeatable = !"PUT".equals(method) && !"DELETE".equals(method)
-                && !"MOVE".equals(method) && !"POST".equals(method);
+        // Saving and deleting name the version they are meant for, so a second time does no harm: if
+        // the first one did get through, the server says that the item has changed.
+        boolean repeatable = !"POST".equals(method);
         for (int attempt = 0; ; attempt++) {
             boolean reused = connect(uri);
             boolean answered = false;

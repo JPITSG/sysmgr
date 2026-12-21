@@ -3,6 +3,7 @@ package com.jpitsg.sysman;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -20,32 +21,52 @@ final class ContentLines {
     }
 
     static final class Param {
+        /** In capitals, which make no difference in names. */
         final String name;
+        /** The name as it was written. */
+        private final String spelling;
         final List<String> values = new ArrayList<>();
 
-        Param(String name) {
-            this.name = name;
+        Param(String spelling) {
+            this.name = spelling.toUpperCase(Locale.US);
+            this.spelling = spelling;
         }
     }
 
     static final class Line {
         /** The line as it was read, with its folds and line ending. Null once it was changed. */
         private String raw;
-        final String group;
+        private String group;
+        /** In capitals, which make no difference in names. */
         final String name;
+        /** The name as it was written. */
+        private final String spelling;
         final List<Param> params = new ArrayList<>();
         /** Everything after the colon, unfolded but still escaped. */
         private String value;
 
-        Line(String raw, String group, String name, String value) {
+        Line(String raw, String group, String spelling, String value) {
             this.raw = raw;
             this.group = group;
-            this.name = name;
+            this.name = spelling.toUpperCase(Locale.US);
+            this.spelling = spelling;
             this.value = value;
         }
 
         String value() {
             return value;
+        }
+
+        /** What ties this line to others that say more about the same thing, or "". */
+        String group() {
+            return group;
+        }
+
+        void setGroup(String next) {
+            if (!next.equals(group)) {
+                group = next;
+                raw = null;
+            }
         }
 
         /** The value as plain text. */
@@ -121,15 +142,30 @@ final class ContentLines {
             raw = null;
         }
 
+        /** An independent copy; as long as neither is changed, both are written as they were read. */
+        Line copy() {
+            Line line = new Line(raw, group, spelling, value);
+            for (Param param : params) {
+                Param copy = new Param(param.spelling);
+                copy.values.addAll(param.values);
+                line.params.add(copy);
+            }
+            return line;
+        }
+
         /** The line in one piece, for comparing. */
         String logical() {
+            return logical(false);
+        }
+
+        private String logical(boolean asWritten) {
             StringBuilder out = new StringBuilder();
             if (!group.isEmpty()) {
                 out.append(group).append('.');
             }
-            out.append(name);
+            out.append(asWritten ? spelling : name);
             for (Param param : params) {
-                out.append(';').append(param.name);
+                out.append(';').append(asWritten ? param.spelling : param.name);
                 if (param.values.isEmpty()) {
                     continue;
                 }
@@ -218,8 +254,48 @@ final class ContentLines {
             return line;
         }
 
+        /** Adds a line right behind another one. */
+        Line addBehind(Line other, String group, String lineName, String value) {
+            Line line = new Line(null, group, lineName, value);
+            int at = content.indexOf(other);
+            content.add(at < 0 ? content.size() : at + 1, line);
+            return line;
+        }
+
         void add(Block block) {
             content.add(block);
+        }
+
+        /** Adds a block in front of the first one called {@code blockName}, or at the end. */
+        void addBefore(String blockName, Block block) {
+            for (int i = 0; i < content.size(); i++) {
+                if (content.get(i) instanceof Block && ((Block) content.get(i)).name.equals(blockName)) {
+                    content.add(i, block);
+                    return;
+                }
+            }
+            content.add(block);
+        }
+
+        /** Adds a block right behind the last one called {@code blockName}, or at the end. */
+        void addAfter(String blockName, Block block) {
+            for (int i = content.size() - 1; i >= 0; i--) {
+                if (content.get(i) instanceof Block && ((Block) content.get(i)).name.equals(blockName)) {
+                    content.add(i + 1, block);
+                    return;
+                }
+            }
+            content.add(block);
+        }
+
+        /** An independent copy with everything inside. */
+        Block copy() {
+            Block block = new Block(name, begin.copy());
+            block.end = end.copy();
+            for (Object item : content) {
+                block.content.add(item instanceof Line ? ((Line) item).copy() : ((Block) item).copy());
+            }
+            return block;
         }
 
         void remove(Object item) {
@@ -232,12 +308,39 @@ final class ContentLines {
         }
     }
 
+    /** Lines that can hold whole files: pictures, sounds, documents. */
+    private static final List<String> ATTACHMENTS = Arrays.asList("ATTACH", "KEY", "LOGO", "PHOTO", "SOUND");
+    /** An address of one is shorter than this. */
+    private static final int MAX_ADDRESS = 4000;
+
+    /** A text without the files in it, for a copy that only serves to put back other details. */
+    static String slim(Document document) {
+        slim(document.root);
+        return document.text();
+    }
+
+    private static void slim(Block block) {
+        for (Line line : block.lines()) {
+            if (ATTACHMENTS.contains(line.name) && line.value.length() > MAX_ADDRESS) {
+                block.remove(line);
+            }
+        }
+        for (Block inner : block.blocks(null)) {
+            slim(inner);
+        }
+    }
+
     /** A whole file. */
     static final class Document {
         private final String before;
         final Block root;
         private final String after;
         private final String lineEnding;
+
+        /** A new file around {@code root}, with the line endings both formats ask for. */
+        Document(Block root) {
+            this("", root, "", "\r\n");
+        }
 
         Document(String before, Block root, String after, String lineEnding) {
             this.before = before;
@@ -265,7 +368,7 @@ final class ContentLines {
         }
 
         private void write(Line line, StringBuilder out) {
-            out.append(line.raw != null ? line.raw : fold(line.logical(), lineEnding));
+            out.append(line.raw != null ? line.raw : fold(line.logical(true), lineEnding));
         }
     }
 
@@ -408,13 +511,13 @@ final class ContentLines {
             group = name.substring(0, dot);
             name = name.substring(dot + 1);
         }
-        Line line = new Line(raw, group, name.trim().toUpperCase(Locale.US), "");
+        Line line = new Line(raw, group, name.trim(), "");
         while (i < length && text.charAt(i) == ';') {
             int start = ++i;
             while (i < length && "=;:".indexOf(text.charAt(i)) < 0) {
                 i++;
             }
-            String paramName = text.substring(start, i).trim().toUpperCase(Locale.US);
+            String paramName = text.substring(start, i).trim();
             if (i >= length || text.charAt(i) != '=') {
                 // vCard 2.1 leaves out "TYPE=".
                 if (!paramName.isEmpty()) {
@@ -495,6 +598,38 @@ final class ContentLines {
             i += Character.charCount(c);
         }
         return out.append(lineEnding).toString();
+    }
+
+    /**
+     * Text as both formats can carry it: one kind of line break and none of the control characters
+     * that neither allows and that make a server's whole answer unreadable.
+     */
+    static String clean(String text) {
+        StringBuilder out = null;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            boolean pair = Character.isHighSurrogate(c) && i + 1 < text.length()
+                    && Character.isLowSurrogate(text.charAt(i + 1));
+            boolean good = pair || c == '\n' || c == '\t'
+                    || c >= ' ' && c != 0x7f && !Character.isSurrogate(c) && c != 0xfffe && c != 0xffff;
+            if (!good && out == null) {
+                out = new StringBuilder(text.length()).append(text, 0, i);
+            }
+            if (c == '\r') {
+                if (i + 1 >= text.length() || text.charAt(i + 1) != '\n') {
+                    out.append('\n');
+                }
+            } else if (good && out != null) {
+                out.append(c);
+                if (pair) {
+                    out.append(text.charAt(i + 1));
+                }
+            }
+            if (pair) {
+                i++;
+            }
+        }
+        return out == null ? text : out.toString();
     }
 
     static String escape(String text) {

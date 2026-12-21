@@ -77,6 +77,10 @@ final class DavManager {
         int events;
         int contacts;
         int unusable;
+        /** Changed on this phone and about to be sent. */
+        int waiting;
+        /** Changed on this phone and given up on. They stay here only. */
+        int stuck;
         /** Whether anything has been compared yet, so that "no differences" means something. */
         boolean checked;
         final List<Problem> problems = new ArrayList<>();
@@ -227,33 +231,25 @@ final class DavManager {
         overview.accounts = DavAccounts.read(context);
         overview.questions = DavQuestions.open(context);
         overview.history = DavHistoryStore.read(context);
-        ContentResolver resolver = context.getContentResolver();
-        boolean calendar = PermissionState.hasCalendar(context);
-        boolean contacts = PermissionState.hasContacts(context);
         for (DavAccounts.Account account : overview.accounts) {
             for (DavAccounts.Place place : account.places) {
-                if (!place.enabled || !(place.isCalendar() ? calendar : contacts)) {
+                if (!place.enabled || !DavSyncRun.permitted(context, place.kind)) {
                     continue;
                 }
-                Account android = android(account, place);
-                DavSyncEngine.State state;
-                int count;
-                if (place.isCalendar()) {
-                    count = DavCalendarStore.count(resolver, android, place.uri);
-                    state = DavCalendarStore.readState(resolver, android, place.uri);
-                    overview.events += count;
-                } else {
-                    count = DavContactStore.count(resolver, android);
-                    state = DavContactStore.readState(resolver, android);
-                    overview.contacts += count;
-                }
+                DavStore<?> store = DavStore.of(context, account, place);
+                DavSyncEngine.State state = store.state();
+                int count = store.count();
+                overview.events += place.isCalendar() ? count : 0;
+                overview.contacts += place.isCalendar() ? 0 : count;
                 overview.counts.put(place.uri, count);
                 overview.unusable += state.unusable.size();
                 overview.checked |= state.comparedAt > 0 && count > 0;
                 for (Map.Entry<String, String> problem : state.problems.entrySet()) {
-                    overview.problems.add(new Problem(place.isCalendar()
-                            ? DavCalendarStore.title(resolver, android, place.uri, problem.getKey())
-                            : DavContactStore.title(resolver, android, problem.getKey()), problem.getValue()));
+                    overview.problems.add(new Problem(store.title(problem.getKey()), problem.getValue()));
+                }
+                for (DavSyncEngine.Waiting item : unsent(store)) {
+                    overview.waiting += item.stuck(place.readOnly) ? 0 : 1;
+                    overview.stuck += item.stuck(place.readOnly) ? 1 : 0;
                 }
             }
         }
@@ -265,11 +261,165 @@ final class DavManager {
         }
     }
 
+    /** What would be lost if the copy on this phone went now. */
+    private static List<DavSyncEngine.Waiting> unsent(DavStore<?> store) throws IOException {
+        List<DavSyncEngine.Waiting> out = new ArrayList<>();
+        for (DavSyncEngine.Waiting item : store.waiting()) {
+            if (!item.deleted || !item.fresh()) {
+                out.add(item);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Counts the changes that haven't reached the server: in one calendar or address book, in an
+     * account when {@code placeUri} is null, or in all when {@code accountId} is null, too.
+     */
+    static void countUnsent(Context context, final String accountId, final String placeUri,
+                            final Done<Integer> done) {
+        final Context app = context.getApplicationContext();
+        onWorker(app, "Counting changes", new Runnable() {
+            @Override
+            public void run() {
+                int count = 0;
+                try {
+                    for (DavAccounts.Account account : DavAccounts.read(app)) {
+                        for (DavAccounts.Place place : account.places) {
+                            if (place.enabled && (accountId == null || account.id.equals(accountId))
+                                    && (placeUri == null || place.uri.equals(placeUri))
+                                    && DavSyncRun.permitted(app, place.kind)) {
+                                count += unsent(DavStore.of(app, account, place)).size();
+                            }
+                        }
+                    }
+                } catch (IOException | RuntimeException e) {
+                    LogStore.append(app, "sync", "Changes can't be counted: " + e.getClass().getSimpleName());
+                }
+                deliver(done, count);
+            }
+        });
+    }
+
+    /** Whether an account that belongs to nothing any more holds changes that were never sent. */
+    static void hasUnsent(Context context, final Account leftover, final Done<Boolean> done) {
+        final Context app = context.getApplicationContext();
+        onWorker(app, "Looking for changes", new Runnable() {
+            @Override
+            public void run() {
+                boolean any = false;
+                try {
+                    any = permitted(app, leftover) && (DavAccounts.TYPE_CALENDARS.equals(leftover.type)
+                            ? DavCalendarStore.unsent(app.getContentResolver(), leftover)
+                            : DavContactStore.unsent(app.getContentResolver(), leftover));
+                } catch (RuntimeException e) {
+                    LogStore.append(app, "sync", "Changes can't be counted: " + e.getClass().getSimpleName());
+                }
+                deliver(done, any);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------
+    //  Questions and History
+    // ------------------------------------------------------------
+
+    /** Puts a question into words. Delivers null when it has settled itself. */
+    static void prepare(Context context, final DavQuestions.Question question,
+                        final Done<DavPrompts.Prompt> done) {
+        prepare(context, question, null, done);
+    }
+
+    /** The same for the button of an entry in History. */
+    static void prepare(Context context, final DavHistoryStore.Entry entry, final Done<DavPrompts.Prompt> done) {
+        prepare(context, null, entry, done);
+    }
+
+    private static void prepare(Context context, final DavQuestions.Question question,
+                                final DavHistoryStore.Entry entry, final Done<DavPrompts.Prompt> done) {
+        final Context app = context.getApplicationContext();
+        onWorker(app, "Asking", new Runnable() {
+            @Override
+            public void run() {
+                DavPrompts.Prompt prompt;
+                try {
+                    prompt = question != null ? DavPrompts.of(app, question) : DavPrompts.of(app, entry);
+                } catch (IOException | RuntimeException e) {
+                    LogStore.append(app, "sync", "A question can't be prepared: " + e.getClass().getSimpleName()
+                            + ": " + e.getMessage());
+                    prompt = new DavPrompts.Prompt("That didn't work",
+                            "The calendar or contacts on this phone can't be read right now.");
+                }
+                DavNotifications.refresh(app, false, false);
+                deliver(done, prompt);
+            }
+        });
+    }
+
+    /** Carries out what the user has chosen. Delivers what they have to know, or "". */
+    static void choose(Context context, final DavPrompts.Choice choice, final Done<String> done) {
+        final Context app = context.getApplicationContext();
+        onWorker(app, "Carrying out a decision", new Runnable() {
+            @Override
+            public void run() {
+                String problem;
+                try {
+                    problem = choice.carryOut(app);
+                } catch (IOException | RuntimeException e) {
+                    LogStore.append(app, "sync", "A decision can't be carried out: " + e.getClass().getSimpleName()
+                            + ": " + e.getMessage());
+                    problem = "That didn't work. Nothing was changed on the server.";
+                }
+                DavNotifications.refresh(app, false, false);
+                DavStateStore.changed(app);
+                syncNow(app, choice.accountId);
+                deliver(done, problem);
+            }
+        });
+    }
+
+    /** What the saved copy of an entry says. */
+    static void describe(Context context, final DavHistoryStore.Entry entry, final Done<String> done) {
+        final Context app = context.getApplicationContext();
+        onWorker(app, "Reading a copy", new Runnable() {
+            @Override
+            public void run() {
+                String text = "";
+                try {
+                    text = DavPrompts.describe(app, entry);
+                } catch (RuntimeException e) {
+                    LogStore.append(app, "sync", "A saved copy can't be shown: " + e.getClass().getSimpleName());
+                }
+                deliver(done, text);
+            }
+        });
+    }
+
+    /**
+     * Ends what is still open about a calendar or address book that isn't synced any more, or about a
+     * whole account when {@code placeUri} is null. What the user had changed stays in History.
+     */
+    private static void close(Context context, String accountId, String placeUri) {
+        for (DavQuestions.Question question : DavQuestions.in(context, accountId, placeUri)) {
+            if (question.single()) {
+                try {
+                    DavDesk.putAway(context, question, question.type.equals(DavQuestions.CLASH)
+                            ? "Changed in two places. Your version is saved here"
+                            : "Deleted on the server. Your version is saved here");
+                } catch (IOException e) {
+                    LogStore.append(context, "sync", "A version couldn't be moved to History: " + e.getMessage());
+                }
+            }
+        }
+        DavQuestions.remove(context, accountId, placeUri);
+        DavHistoryStore.close(context, accountId, placeUri);
+    }
+
     // ------------------------------------------------------------
     //  Android's accounts and schedule
     // ------------------------------------------------------------
 
-    private static Account android(DavAccounts.Account account, DavAccounts.Place place) {
+    static Account android(DavAccounts.Account account, DavAccounts.Place place) {
         return place.isCalendar() ? new Account(account.androidName, DavAccounts.TYPE_CALENDARS)
                 : new Account(place.androidName, DavAccounts.TYPE_CONTACTS);
     }
@@ -374,16 +524,71 @@ final class DavManager {
                 request(account, authority);
             }
         }
-        for (DavQuestions.Question question : DavQuestions.open(context)) {
+        for (DavQuestions.Question question : DavQuestions.all(context)) {
             // Left from before a restore brought other accounts.
             DavAccounts.Account account = DavAccounts.find(context, question.accountId);
             DavAccounts.Place place = account == null ? null : account.place(question.placeUri);
             if (place == null || !place.enabled) {
-                DavQuestions.remove(context, question.accountId, question.placeUri);
+                close(context, question.accountId, question.placeUri);
+            }
+        }
+        for (DavAccounts.Account account : DavAccounts.read(context)) {
+            if (account.wantsCalendars() && PermissionState.hasCalendar(context)) {
+                tidyCalendars(context, account);
             }
         }
         DavNotifications.refresh(context, false, false);
         DavStateStore.changed(context);
+    }
+
+    /**
+     * Takes away the copies of calendars that are switched off. A restore can leave some behind, and
+     * apps would go on changing them although nobody sends that any more. One that holds changes which
+     * were never sent is switched on again instead.
+     */
+    private static void tidyCalendars(Context context, DavAccounts.Account account) {
+        for (final String uri : calendarsOnPhone(context, account)) {
+            DavAccounts.Place place = account.place(uri);
+            if (place != null && place.enabled) {
+                continue;
+            }
+            DavAccounts.Place copy = place == null ? new DavAccounts.Place() : place;
+            copy.uri = uri;
+            try {
+                if (unsent(DavStore.of(context, account, copy)).isEmpty()) {
+                    DavCalendarStore.delete(context.getContentResolver(), android(account, copy), uri);
+                } else if (place != null) {
+                    DavAccounts.change(context, account.id, new DavAccounts.Change() {
+                        @Override
+                        public void apply(DavAccounts.Account stored) {
+                            DavAccounts.Place same = stored.place(uri);
+                            if (same != null) {
+                                same.enabled = true;
+                            }
+                        }
+                    });
+                }
+            } catch (IOException e) {
+                LogStore.append(context, "sync", "A calendar can't be tidied up: " + e.getMessage());
+            }
+        }
+    }
+
+    /** The addresses of the calendars an account has on this phone, switched on or not. */
+    private static List<String> calendarsOnPhone(Context context, DavAccounts.Account account) {
+        Account android = new Account(account.androidName, DavAccounts.TYPE_CALENDARS);
+        List<String> out = new ArrayList<>();
+        try (Cursor cursor = context.getContentResolver().query(
+                DavStore.asSyncAdapter(Calendars.CONTENT_URI, android), new String[]{Calendars._SYNC_ID},
+                Calendars.ACCOUNT_NAME + "=? AND " + Calendars.ACCOUNT_TYPE + "=?",
+                new String[]{android.name, android.type}, null)) {
+            while (cursor != null && cursor.moveToNext()) {
+                if (!cursor.isNull(0)) {
+                    out.add(cursor.getString(0));
+                }
+            }
+        }
+        return out;
     }
 
     private static void schedule(Account account, String authority, long seconds) {
@@ -436,7 +641,10 @@ final class DavManager {
     //  Accounts and calendars
     // ------------------------------------------------------------
 
-    /** Switches one calendar or address book on or off. Off removes its copy from the phone. */
+    /**
+     * Switches one calendar or address book on or off. Off removes its copy from the phone, along with
+     * any changes that haven't been sent; see {@link #countUnsent}.
+     */
     static void setPlaceEnabled(final Context context, final String accountId, final String placeUri,
                                 final boolean enabled) {
         final Context app = context.getApplicationContext();
@@ -454,7 +662,7 @@ final class DavManager {
             @Override
             public void run() {
                 if (!enabled) {
-                    DavQuestions.remove(app, accountId, placeUri);
+                    close(app, accountId, placeUri);
                     removeUnwantedCopies(app, accountId);
                     DavAccounts.change(app, accountId, new DavAccounts.Change() {
                         @Override
@@ -497,17 +705,8 @@ final class DavManager {
         if (calendars.isEmpty()) {
             AccountManager.get(context).removeAccountExplicitly(android);
         } else if (PermissionState.hasCalendar(context)) {
-            List<String> present = new ArrayList<>();
-            try (Cursor cursor = context.getContentResolver().query(
-                    DavCalendarStore.asSyncAdapter(Calendars.CONTENT_URI, android), new String[]{Calendars._SYNC_ID},
-                    Calendars.ACCOUNT_NAME + "=? AND " + Calendars.ACCOUNT_TYPE + "=?",
-                    new String[]{android.name, android.type}, null)) {
-                while (cursor != null && cursor.moveToNext()) {
-                    present.add(cursor.getString(0));
-                }
-            }
-            for (String uri : present) {
-                if (uri != null && !calendars.contains(uri)) {
+            for (String uri : calendarsOnPhone(context, account)) {
+                if (!calendars.contains(uri)) {
                     DavCalendarStore.delete(context.getContentResolver(), android, uri);
                 }
             }
@@ -534,9 +733,9 @@ final class DavManager {
                 }
                 boolean valid = account.appPassword && !DavStateStore.signInNeeded(app, accountId);
                 String password = DavSecretStore.password(app, accountId);
+                close(app, accountId, null);
                 DavAccounts.remove(app, accountId);
                 DavSecretStore.remove(app, accountId);
-                DavQuestions.remove(app, accountId, null);
                 DavStateStore.remove(app, accountId);
                 if (DavAccounts.read(app).isEmpty()) {
                     DavAccounts.setEnabled(app, false);
@@ -561,12 +760,6 @@ final class DavManager {
                 DavStateStore.changed(app);
             }
         });
-    }
-
-    static void answer(Context context, DavQuestions.Question question) {
-        DavQuestions.approve(context, question);
-        DavNotifications.refresh(context, false, false);
-        syncNow(context, question.accountId);
     }
 
     /** Ends running syncs before a restore replaces the settings. Waits for them; not for the main thread. */
