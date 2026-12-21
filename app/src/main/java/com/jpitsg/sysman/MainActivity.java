@@ -50,6 +50,7 @@ import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.format.DateUtils;
 import android.text.method.ScrollingMovementMethod;
 import android.text.style.ForegroundColorSpan;
 import android.util.LruCache;
@@ -206,6 +207,14 @@ public final class MainActivity extends Activity {
     private TextView upgradeDateValue;
     private TextView upgradeSizeValue;
     private ToggleSwitch upgradeAutoSwitch;
+    private ToggleSwitch autoBackupSwitch;
+    private LinearLayout autoBackupDetails;
+    private Button autoBackupTimeButton;
+    private TextView autoBackupNextValue;
+    private TextView autoBackupFailureNote;
+    private int autoBackupHour;
+    private int autoBackupMinute;
+    private LiveSaveGroup autoBackupSettingsSave;
     private Button upgradeRefreshButton;
     private Button upgradeInstallButton;
     private TextView wifiBadge;
@@ -274,7 +283,8 @@ public final class MainActivity extends Activity {
     private Button volumeRuleDndDisableButton;
     private int volumeRuleHour = -1;
     private int volumeRuleMinute = -1;
-    private TimePickerDialog volumeRuleTimeDialog;
+    private TimePickerDialog timeDialog;
+    private TimeListener timeListener;
     private int volumeRuleDndMode = Config.DND_UNCHANGED;
     private EditText rebootTriggerPackageField;
     private EditText rebootTriggerTitleField;
@@ -514,8 +524,6 @@ public final class MainActivity extends Activity {
     private volatile boolean wifiIoRequested;
     private volatile boolean logIoInFlight;
     private volatile boolean logIoRequested;
-    private volatile boolean backupOperationInFlight;
-    private volatile boolean backupRestoreInFlight;
     private volatile boolean upgradeDownloadInFlight;
     private File pendingUpgradeApk;
     private boolean autoUpgradeCheckPending;
@@ -1031,6 +1039,7 @@ public final class MainActivity extends Activity {
         OpenVpnManager.sync(this, "activity-open");
         BeaconManager.sync(this, "activity-open");
         DavManager.sync(this, "activity-open");
+        SystemBackupManager.sync(this, "activity-open");
     }
 
     // ============================================================
@@ -3294,6 +3303,49 @@ public final class MainActivity extends Activity {
         addRowButton(row, restoreBackupButton);
         addNote(actions, "Needs a connected Remote Link and a server with backups enabled. "
                 + "Restoring replaces everything on this phone with the backup you choose.");
+
+        LinearLayout automatic = section(frame.content, "Automatic backups");
+        autoBackupSwitch = addGroupedToggle(addToggleGroup(automatic), "Enable automatic backups",
+                "Back up every day at the time you choose");
+        autoBackupDetails = newColumn();
+        automatic.addView(autoBackupDetails, stack(automatic));
+        autoBackupTimeButton = addPickerButton(autoBackupDetails, "Time", "", new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                showTimePicker(autoBackupHour, autoBackupMinute, new TimeListener() {
+                    @Override
+                    public void onTime(int hour, int minute) {
+                        if (hour != autoBackupHour || minute != autoBackupMinute) {
+                            setAutoBackupTime(hour, minute);
+                            autoBackupSettingsSave.saveNow();
+                        }
+                    }
+                });
+            }
+        });
+        LinearLayout next = newColumn();
+        autoBackupDetails.addView(next, stack(autoBackupDetails));
+        autoBackupNextValue = addInfoRow(next, "Next backup", "", COLOR_TEXT);
+        autoBackupFailureNote = historyText("", 12.5f, COLOR_BAD, false);
+        autoBackupDetails.addView(autoBackupFailureNote, stack(autoBackupDetails));
+        addNote(autoBackupDetails, "If Remote Link is down at that time, the backup is made once it is back.");
+    }
+
+    private void setAutoBackupTime(int hour, int minute) {
+        autoBackupHour = hour;
+        autoBackupMinute = minute;
+        autoBackupTimeButton.setText(formatRuleTime(hour, minute));
+    }
+
+    private boolean saveAutoBackupConfig() {
+        boolean enabled = autoBackupSwitch.isChecked();
+        Config.get(this).saveAutoBackup(enabled, autoBackupHour, autoBackupMinute);
+        LogStore.append(this, "backup", enabled
+                ? "Automatic backups on, daily at " + formatRuleTime(autoBackupHour, autoBackupMinute)
+                : "Automatic backups off");
+        SystemBackupManager.settingsChanged(this, "settings-changed");
+        refreshSystemBackupStatus();
+        return true;
     }
 
     private void buildPermissionsPanel() {
@@ -6194,18 +6246,27 @@ public final class MainActivity extends Activity {
     }
 
     private void showVolumeRuleTimePicker() {
-        showVolumeRuleTimePicker(volumeRuleHour >= 0 ? volumeRuleHour : 17,
-                volumeRuleMinute >= 0 ? volumeRuleMinute : 0);
+        showTimePicker(volumeRuleHour >= 0 ? volumeRuleHour : 17,
+                volumeRuleMinute >= 0 ? volumeRuleMinute : 0, new TimeListener() {
+                    @Override
+                    public void onTime(int hour, int minute) {
+                        setVolumeRuleTime(hour, minute);
+                    }
+                });
     }
 
-    private void showVolumeRuleTimePicker(int initialHour, int initialMinute) {
+    private interface TimeListener {
+        void onTime(int hour, int minute);
+    }
+
+    private void showTimePicker(int initialHour, int initialMinute, final TimeListener listener) {
         final TimePickerDialog dialog = new TimePickerDialog(
                 this,
                 Ui.dark ? R.style.SysmgrDialog_Dark : R.style.SysmgrDialog_Light,
                 new TimePickerDialog.OnTimeSetListener() {
                     @Override
                     public void onTimeSet(android.widget.TimePicker view, int hourOfDay, int minute) {
-                        setVolumeRuleTime(hourOfDay, minute);
+                        listener.onTime(hourOfDay, minute);
                     }
                 },
                 initialHour,
@@ -6214,12 +6275,14 @@ public final class MainActivity extends Activity {
         dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
             @Override
             public void onDismiss(DialogInterface ignored) {
-                if (volumeRuleTimeDialog == dialog) {
-                    volumeRuleTimeDialog = null;
+                if (timeDialog == dialog) {
+                    timeDialog = null;
+                    timeListener = null;
                 }
             }
         });
-        volumeRuleTimeDialog = dialog;
+        timeDialog = dialog;
+        timeListener = listener;
         dialog.show();
     }
 
@@ -6229,15 +6292,14 @@ public final class MainActivity extends Activity {
      * off the new screen. Open a fresh one in its place, on the time that was showing.
      */
     private void refitTimePicker() {
-        TimePickerDialog open = volumeRuleTimeDialog;
+        TimePickerDialog open = timeDialog;
+        TimeListener listener = timeListener;
         if (open == null || !open.isShowing()) {
             return;
         }
         Bundle state = open.onSaveInstanceState();
-        int hour = state.getInt("hour", volumeRuleHour >= 0 ? volumeRuleHour : 17);
-        int minute = state.getInt("minute", volumeRuleMinute >= 0 ? volumeRuleMinute : 0);
         open.dismiss();
-        showVolumeRuleTimePicker(hour, minute);
+        showTimePicker(state.getInt("hour"), state.getInt("minute"), listener);
     }
 
     private void setVolumeRuleTime(int hour, int minute) {
@@ -7127,8 +7189,9 @@ public final class MainActivity extends Activity {
         String label;
         int background;
         int foreground;
-        if (backupOperationInFlight) {
-            label = backupRestoreInFlight ? "RESTORING" : "BACKING UP";
+        boolean busy = SystemBackupManager.isBusy();
+        if (busy) {
+            label = SystemBackupManager.isRestoring() ? "RESTORING" : "BACKING UP";
             background = COLOR_PRIMARY_CONTAINER;
             foreground = COLOR_PRIMARY_ON_CONTAINER;
         } else if (!config.remoteLinkEnabled()) {
@@ -7158,12 +7221,50 @@ public final class MainActivity extends Activity {
             foreground = COLOR_PRIMARY_ON_CONTAINER;
         }
         setPillState(systemBackupPill, label, background, foreground);
-        setTileDetail("backup", "Settings, history, VPN");
-        setTileLook("backup", exists || config.lastBackupMillis() > 0L ? Ui.TONE_OK : Ui.TONE_NEUTRAL);
-        boolean canBackUp = connected && checked && available && !backupOperationInFlight;
+        refreshAutoBackupStatus(config, connected, checked && !available);
+        boolean canBackUp = connected && checked && available && !busy;
         applyButtonState(backUpButton, canBackUp, COLOR_PRIMARY, COLOR_ON_ACCENT);
         applyButtonState(restoreBackupButton, canBackUp && exists,
                 COLOR_PRIMARY_CONTAINER, COLOR_PRIMARY_ON_CONTAINER);
+    }
+
+    private void refreshAutoBackupStatus(Config config, boolean connected, boolean unavailable) {
+        boolean enabled = config.autoBackupEnabled();
+        String failure = enabled ? SystemBackupManager.lastFailure() : null;
+        if (!enabled) {
+            setTileDetail("backup", "Manual only");
+        } else if (failure != null) {
+            setTileDetail("backup", "Daily backup failed");
+        } else {
+            setTileDetail("backup", "Daily " + formatRuleTime(config.autoBackupHour(), config.autoBackupMinute()));
+        }
+
+        autoBackupDetails.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        String next;
+        boolean blocked = false;
+        if (!config.remoteLinkEnabled()) {
+            next = "Turn on Remote Link first";
+            blocked = true;
+        } else if (connected && unavailable) {
+            next = "Turn on backups on your server first";
+            blocked = true;
+        } else if (SystemBackupManager.isBusy() && !SystemBackupManager.isRestoring()) {
+            next = "Now";
+        } else if (SystemBackupManager.isWaiting(this)) {
+            next = connected ? "In a moment" : "When Remote Link is back";
+        } else {
+            next = formatComingTime(SystemBackupManager.nextMillis(this));
+        }
+        autoBackupNextValue.setText(next);
+        autoBackupNextValue.setTextColor(blocked ? COLOR_BAD : COLOR_TEXT);
+        autoBackupFailureNote.setText(failure == null ? "" : "The last automatic backup failed: " + failure);
+        autoBackupFailureNote.setVisibility(failure == null ? View.GONE : View.VISIBLE);
+    }
+
+    /** A time within the next day or so, such as "Tomorrow, 03:00". */
+    private String formatComingTime(long millis) {
+        String day = DateUtils.isToday(millis) ? "Today" : "Tomorrow";
+        return day + ", " + new SimpleDateFormat("HH:mm", Locale.US).format(new Date(millis));
     }
 
     private void refreshUpgradeStatus() {
@@ -7595,6 +7696,8 @@ public final class MainActivity extends Activity {
             remoteLinkHeartbeatSecondsField.setText(Integer.toString(config.remoteLinkHeartbeatSeconds()));
             remoteLinkAcceptAnySslCertSwitch.setChecked(config.remoteLinkAcceptAnySslCert());
             upgradeAutoSwitch.setChecked(config.autoUpgradeEnabled());
+            autoBackupSwitch.setChecked(config.autoBackupEnabled());
+            setAutoBackupTime(config.autoBackupHour(), config.autoBackupMinute());
             vpnUsernameField.setText(config.vpnUsername());
             vpnPasswordField.setText(config.vpnPassword());
             vpnKeyPassphraseField.setText(config.vpnKeyPassphrase());
@@ -7776,6 +7879,14 @@ public final class MainActivity extends Activity {
             }
         });
         bindLiveToggles(upgradeSettings, upgradeAutoSwitch);
+
+        autoBackupSettingsSave = liveSaveGroup(new LiveSaveAction() {
+            @Override
+            public boolean save() {
+                return saveAutoBackupConfig();
+            }
+        });
+        bindLiveToggles(autoBackupSettingsSave, autoBackupSwitch);
 
         vpnSettingsSave = liveSaveGroup(new LiveSaveAction() {
             @Override
@@ -8574,7 +8685,7 @@ public final class MainActivity extends Activity {
     /** The tiles on the overview that carry a switch. */
     private static final String[] SWITCH_TILES = {
             "remote_link", "vpn", "vnc", "beacon", "sync", "gps", "notification_backup", "alerts",
-            "battery", "reboot", "upgrade", "log"};
+            "battery", "reboot", "backup", "upgrade", "log"};
 
     /** The page switches that say whether a feature is on. None for features that are started and stopped. */
     private ToggleSwitch[] pageSwitchesFor(String id) {
@@ -8595,6 +8706,8 @@ public final class MainActivity extends Activity {
                 return new ToggleSwitch[]{batteryAlertEnabledSwitch};
             case "reboot":
                 return new ToggleSwitch[]{rebootAutomationEnabledSwitch};
+            case "backup":
+                return new ToggleSwitch[]{autoBackupSwitch};
             case "upgrade":
                 return new ToggleSwitch[]{upgradeAutoSwitch};
             case "log":
@@ -9180,54 +9293,17 @@ public final class MainActivity extends Activity {
         if (!canUseRemoteBackup(false)) {
             return;
         }
-        final Context app = getApplicationContext();
-        final Config config = Config.get(app);
-        final long previousBackupMillis = config.lastBackupMillis();
-        final long backupMillis = System.currentTimeMillis();
-        config.setLastBackupMillis(backupMillis);
-        backupOperationInFlight = true;
-        backupRestoreInFlight = false;
-        LogStore.append(app, "backup", "Backup started");
-        refreshSystemBackupStatus();
-        Toast.makeText(this, "Backing up to Remote Link", Toast.LENGTH_SHORT).show();
-
-        new Thread(new Runnable() {
+        boolean started = SystemBackupManager.backUp(this, new SystemBackupManager.Done() {
             @Override
-            public void run() {
-                File archive = null;
-                Exception failure = null;
-                try {
-                    archive = SystemBackupArchive.create(app);
-                    RemoteBackupClient.upload(app, archive);
-                } catch (Exception e) {
-                    failure = e;
-                    config.setLastBackupMillis(previousBackupMillis);
-                } finally {
-                    if (archive != null) {
-                        //noinspection ResultOfMethodCallIgnored
-                        archive.delete();
-                    }
-                }
-                final Exception resultFailure = failure;
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        backupOperationInFlight = false;
-                        backupRestoreInFlight = false;
-                        if (resultFailure == null) {
-                            LogStore.append(MainActivity.this, "backup", "Backup completed");
-                            Toast.makeText(MainActivity.this, "Backup completed",
-                                    Toast.LENGTH_SHORT).show();
-                        } else {
-                            String detail = operationFailureMessage(resultFailure, "Backup failed");
-                            LogStore.append(MainActivity.this, "backup", "Backup failed: " + detail);
-                            Toast.makeText(MainActivity.this, detail, Toast.LENGTH_LONG).show();
-                        }
-                        refreshStatusAndLog();
-                    }
-                });
+            public void onDone(String failure) {
+                Toast.makeText(MainActivity.this, failure == null ? "Backup completed" : failure,
+                        failure == null ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG).show();
+                refreshStatusAndLog();
             }
-        }, "SystemManagerBackup").start();
+        });
+        if (started) {
+            Toast.makeText(this, "Backing up to Remote Link", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void confirmSystemRestore() {
@@ -9263,8 +9339,9 @@ public final class MainActivity extends Activity {
             return;
         }
         final Context app = getApplicationContext();
-        backupOperationInFlight = true;
-        backupRestoreInFlight = true;
+        if (!SystemBackupManager.beginRestore(app)) {
+            return;
+        }
         LogStore.append(app, "backup", "Restore started backup=" + (backup.id.isEmpty() ? "latest" : backup.id));
         refreshSystemBackupStatus();
         Toast.makeText(this, "Restoring from Remote Link", Toast.LENGTH_SHORT).show();
@@ -9299,8 +9376,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        backupOperationInFlight = false;
-                        backupRestoreInFlight = false;
+                        SystemBackupManager.endRestore(app);
                         if (resumeServices) {
                             loadConfigIntoFields();
                             syncAfterBackupRestore();
@@ -9318,7 +9394,7 @@ public final class MainActivity extends Activity {
                             refreshNotificationHistory();
                             refreshNotificationBackupHistory();
                         } else {
-                            String detail = operationFailureMessage(resultFailure, "Restore failed");
+                            String detail = RemoteBackupClient.failureMessage(resultFailure, "Restore failed");
                             LogStore.append(MainActivity.this, "backup", "Restore failed: " + detail);
                             Toast.makeText(MainActivity.this, detail, Toast.LENGTH_LONG).show();
                         }
@@ -9330,7 +9406,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean canUseRemoteBackup(boolean requireExistingBackup) {
-        if (backupOperationInFlight) {
+        if (SystemBackupManager.isBusy()) {
             Toast.makeText(this, "A backup operation is already running", Toast.LENGTH_SHORT).show();
             return false;
         }
@@ -9445,7 +9521,7 @@ public final class MainActivity extends Activity {
                         upgradeDownloadInFlight = false;
                         refreshUpgradeStatus();
                         if (resultFailure != null) {
-                            String detail = operationFailureMessage(
+                            String detail = RemoteBackupClient.failureMessage(
                                     resultFailure, "Upgrade download failed");
                             LogStore.append(MainActivity.this, "upgrade",
                                     "Upgrade download failed: " + detail);
@@ -9567,18 +9643,6 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private String operationFailureMessage(Exception error, String fallback) {
-        if (error == null) {
-            return fallback;
-        }
-        String message = error.getMessage();
-        if (message == null || message.trim().isEmpty()) {
-            return fallback;
-        }
-        message = message.replace('\r', ' ').replace('\n', ' ').trim();
-        return message.length() > 180 ? message.substring(0, 177) + "..." : message;
-    }
-
     private void syncAfterBackupRestore() {
         Config config = Config.get(this);
         if (config.isTrackingEnabled()) {
@@ -9596,6 +9660,11 @@ public final class MainActivity extends Activity {
         OpenVpnManager.sync(this, "backup-restore");
         VncManager.sync(this, "backup-restore");
         DavManager.sync(this, "backup-restore");
+        if (config.autoBackupEnabled()) {
+            // The backup may be weeks old, but nothing was missed: start over from now.
+            config.saveAutoBackup(true, config.autoBackupHour(), config.autoBackupMinute());
+        }
+        SystemBackupManager.settingsChanged(this, "backup-restore");
     }
 
     private void openIntent(Intent intent) {

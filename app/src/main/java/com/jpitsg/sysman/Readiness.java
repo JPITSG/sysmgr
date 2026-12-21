@@ -71,6 +71,8 @@ final class Readiness {
                 return battery(app);
             case "reboot":
                 return reboot(app, config);
+            case "backup":
+                return backup(app, config);
             case "upgrade":
                 return remoteLink(config);
             default:
@@ -241,6 +243,18 @@ final class Readiness {
         }
         if (!PermissionState.notificationListenerEnabled(app)) {
             return new Block("allow Notification access first");
+        }
+        return null;
+    }
+
+    private static Block backup(Context app, Config config) {
+        Block link = remoteLink(config);
+        if (link != null) {
+            return link;
+        }
+        if (RemoteLinkStateStore.isConnected(app) && SystemBackupStateStore.isChecked(app)
+                && !SystemBackupStateStore.isServerAvailable(app)) {
+            return new Block("turn on backups on your server first");
         }
         return null;
     }

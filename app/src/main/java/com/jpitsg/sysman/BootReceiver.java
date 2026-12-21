@@ -22,6 +22,7 @@ public final class BootReceiver extends BroadcastReceiver {
         BeaconManager.sync(context, "boot:" + action);
         VncManager.sync(context, "boot:" + action);
         DavManager.sync(context, "boot:" + action);
+        SystemBackupManager.sync(context, "boot:" + action);
         if (config.isTrackingEnabled()) {
             NetworkStateStore.seedIfMissing(context, WifiInfoReader.read(context), "boot");
             NetworkMonitorService.sync(context);

@@ -245,6 +245,19 @@ final class RemoteBackupClient {
         return new IOException(detail);
     }
 
+    /** One short line that says what went wrong, for a message on the screen. */
+    static String failureMessage(Throwable error, String fallback) {
+        if (error == null) {
+            return fallback;
+        }
+        String message = error.getMessage();
+        if (message == null || message.trim().isEmpty()) {
+            return fallback;
+        }
+        message = message.replace('\r', ' ').replace('\n', ' ').trim();
+        return message.length() > 180 ? message.substring(0, 177) + "..." : message;
+    }
+
     private static void consume(HttpURLConnection connection) {
         try (InputStream input = connection.getInputStream()) {
             byte[] buffer = new byte[4096];

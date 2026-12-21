@@ -500,6 +500,7 @@ public final class RemoteLinkService extends Service {
                     // An older daemon does not advertise full-backup support.
                     SystemBackupStateStore.setServerState(this, false, false, 0L);
                 }
+                SystemBackupManager.startIfDue(this);
                 if (json.has("upgrade_apk")) {
                     applyUpgradeStatus(json);
                 } else if ("hello_ack".equals(type)) {

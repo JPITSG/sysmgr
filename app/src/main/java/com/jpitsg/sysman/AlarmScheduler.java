@@ -199,6 +199,38 @@ final class AlarmScheduler {
         LogStore.append(app, "alarm", "Canceled Remote Link watchdog");
     }
 
+    static void scheduleAutomaticBackup(Context context, long triggerAtMillis, String reason) {
+        Context app = context.getApplicationContext();
+        AlarmManager alarmManager = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager == null) {
+            LogStore.append(app, "alarm", "AlarmManager unavailable for automatic backup");
+            return;
+        }
+
+        PendingIntent pendingIntent = pendingIntent(app, TaskIds.AUTOMATIC_BACKUP, "backup:" + reason);
+        try {
+            // Always allow-while-idle, like the watchdog: a backup is mostly wanted at night, when
+            // the phone has been lying still for hours.
+            if (canScheduleExact(alarmManager)) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent);
+            } else {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pendingIntent);
+            }
+            LogStore.append(app, "alarm", "Scheduled automatic backup in "
+                    + Math.max(0L, (triggerAtMillis - System.currentTimeMillis()) / 1000L) + " sec reason=" + reason);
+        } catch (SecurityException e) {
+            LogStore.append(app, "alarm", "Automatic backup scheduling failed: " + e.getMessage());
+        }
+    }
+
+    static void cancelAutomaticBackup(Context context) {
+        Context app = context.getApplicationContext();
+        AlarmManager alarmManager = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager != null) {
+            alarmManager.cancel(pendingIntent(app, TaskIds.AUTOMATIC_BACKUP, "cancel"));
+        }
+    }
+
     static void scheduleNextVolumeRule(Context context, String reason) {
         Context app = context.getApplicationContext();
         List<Config.VolumeRule> rules = Config.get(app).volumeRules();

@@ -49,6 +49,10 @@ public final class AlarmReceiver extends BroadcastReceiver {
             VolumeControlManager.handleScheduledAlarm(context, reason);
             return;
         }
+        if (TaskIds.AUTOMATIC_BACKUP.equals(taskId)) {
+            SystemBackupManager.handleAlarm(context);
+            return;
+        }
         try {
             SystemTaskService.startTask(context, taskId, reason, true);
         } catch (RuntimeException e) {

@@ -59,9 +59,15 @@ final class SystemBackupStateStore {
                 .putLong(KEY_BACKUP_MTIME, modifiedAtMillis)
                 .apply();
         if (changed) {
-            app.sendBroadcast(new Intent(ACTION_STATE_CHANGED)
-                    .setPackage(app.getPackageName()));
+            notifyChanged(app);
         }
+    }
+
+    /** Has whoever shows the state of backups look again. */
+    static void notifyChanged(Context context) {
+        Context app = context.getApplicationContext();
+        app.sendBroadcast(new Intent(ACTION_STATE_CHANGED)
+                .setPackage(app.getPackageName()));
     }
 
     private static SharedPreferences prefs(Context context) {

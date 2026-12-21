@@ -7,6 +7,7 @@ final class TaskIds {
     static final String REBOOT_SCHEDULED = "reboot_scheduled";
     static final String REBOOT_DELAYED_TEST = "reboot_delayed_test";
     static final String REMOTE_LINK_WATCHDOG = "remote_link_watchdog";
+    static final String AUTOMATIC_BACKUP = "automatic_backup";
 
     private TaskIds() {
     }

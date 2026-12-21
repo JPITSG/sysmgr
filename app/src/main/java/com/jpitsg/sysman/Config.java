@@ -103,6 +103,10 @@ final class Config {
     // Keep the old key so an existing install retains the date of its last
     // settings export as the initial full-backup date.
     private static final String KEY_LAST_BACKUP_MILLIS = "settings_last_export_millis";
+    private static final String KEY_AUTO_BACKUP_ENABLED = "auto_backup_enabled";
+    private static final String KEY_AUTO_BACKUP_HOUR = "auto_backup_hour";
+    private static final String KEY_AUTO_BACKUP_MINUTE = "auto_backup_minute";
+    private static final String KEY_AUTO_BACKUP_SINCE_MILLIS = "auto_backup_since_millis";
     private static final String KEY_VPN_USERNAME = "vpn_username";
     private static final String KEY_VPN_PASSWORD = "vpn_password";
     private static final String KEY_VPN_KEY_PASSPHRASE = "vpn_key_passphrase";
@@ -1154,6 +1158,32 @@ final class Config {
 
     void setLastBackupMillis(long timestampMillis) {
         prefs.edit().putLong(KEY_LAST_BACKUP_MILLIS, Math.max(0L, timestampMillis)).apply();
+    }
+
+    boolean autoBackupEnabled() {
+        return prefs.getBoolean(KEY_AUTO_BACKUP_ENABLED, false);
+    }
+
+    int autoBackupHour() {
+        return intValue(KEY_AUTO_BACKUP_HOUR, 3, 0, 23);
+    }
+
+    int autoBackupMinute() {
+        return intValue(KEY_AUTO_BACKUP_MINUTE, 0, 0, 59);
+    }
+
+    /** Since when automatic backups run at this time. Before that, none was missed. */
+    long autoBackupSinceMillis() {
+        return prefs.getLong(KEY_AUTO_BACKUP_SINCE_MILLIS, 0L);
+    }
+
+    void saveAutoBackup(boolean enabled, int hour, int minute) {
+        prefs.edit()
+                .putBoolean(KEY_AUTO_BACKUP_ENABLED, enabled)
+                .putInt(KEY_AUTO_BACKUP_HOUR, clamp(hour, 0, 23))
+                .putInt(KEY_AUTO_BACKUP_MINUTE, clamp(minute, 0, 59))
+                .putLong(KEY_AUTO_BACKUP_SINCE_MILLIS, System.currentTimeMillis())
+                .apply();
     }
 
     void saveGpsConfig(

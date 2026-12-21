@@ -56,8 +56,8 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
   grey when off. Tap a tile to open that feature's settings page. Every feature
   with an on/off of its own (Remote Link, OpenVPN, VNC Server, Beacon, Calendar
   & Contacts, GPS Logger, Notification Backup, High Priority Alerts, Battery
-  Alerts, Reboot Automation, automatic upgrades and the Log) also carries a
-  switch right on the tile. Turning one off always works; turning one on needs the feature to be
+  Alerts, Reboot Automation, automatic backups, automatic upgrades and the Log)
+  also carries a switch right on the tile. Turning one off always works; turning one on needs the feature to be
   ready — a server address filled in, a profile imported, a permission granted
   — so until then the switch is faded, and a tap on it says what is missing
   instead. Light, dark or follow-the-phone themes can be switched from the
@@ -145,7 +145,11 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
   calendars and contacts aren't included: they are downloaded again. The server
   keeps the five most recent backups, and Restore lists them with their date and
   size to choose from. The app says first if some of your changes to calendars
-  and contacts haven't reached their server yet.
+  and contacts haven't reached their server yet. **Automatic backups** make one
+  every day at the time you choose. If the phone is off or the Remote Link is
+  down at that time, the backup is made as soon as the server can be reached
+  again; one that fails is tried again after 15 minutes, 30 minutes, 1 hour and
+  2 hours, and the Backup page says what went wrong.
 - **Remote Link quality tests** — measure average round-trip latency over a
   10-second sample window with live results, then measure both directions with
   live byte progress during a sequential exact 1 MiB upload to sysmgrd and
@@ -216,6 +220,9 @@ Bluetooth reception or device-specific sleep behavior.
 Run `python3 tests/test_dav_sync.py` to check Calendar & Contacts without a
 phone or a server: reading and rewriting events and contacts, time zones, the
 HTTP and XML handling, and the sync itself with random changes and interruptions.
+
+Run `python3 tests/test_backup_schedule.py` with a JDK to check when automatic
+backups are due, in several time zones and when the clocks change.
 
 Run `python3 tests/test_backup_keep.py` to check which backups the server keeps,
 lists and sends.
