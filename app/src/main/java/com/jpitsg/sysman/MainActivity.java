@@ -7119,6 +7119,12 @@ public final class MainActivity extends Activity {
                 enabled ? COLOR_PRIMARY_ON_CONTAINER : COLOR_NEUTRAL_ON_CONTAINER);
     }
 
+    /** When the backup that Restore brings back was made, or 0 when nobody knows. */
+    private long latestBackupMillis() {
+        long timestamp = SystemBackupStateStore.backupModifiedAtMillis(this);
+        return timestamp > 0L ? timestamp : Config.get(this).lastBackupMillis();
+    }
+
     private void refreshSystemBackupStatus() {
         Config config = Config.get(this);
         boolean connected = config.remoteLinkEnabled() && RemoteLinkStateStore.isConnected(this);
@@ -7153,10 +7159,7 @@ public final class MainActivity extends Activity {
             background = COLOR_NEUTRAL_CONTAINER;
             foreground = COLOR_NEUTRAL_ON_CONTAINER;
         } else {
-            long timestamp = SystemBackupStateStore.backupModifiedAtMillis(this);
-            if (timestamp <= 0L) {
-                timestamp = config.lastBackupMillis();
-            }
+            long timestamp = latestBackupMillis();
             label = timestamp > 0L ? formatBackupDate(timestamp) : "AVAILABLE";
             background = COLOR_PRIMARY_CONTAINER;
             foreground = COLOR_PRIMARY_ON_CONTAINER;
@@ -9250,9 +9253,9 @@ public final class MainActivity extends Activity {
 
     /** @param unsent changes to events and contacts that the restored settings may know nothing about */
     private void confirmSystemRestore(int unsent) {
-        OpenVpnConfirmDialog.show(this, "Restore backup?",
-                "This replaces all System Manager settings, credentials, history, logs, and VPN files with the "
-                        + "Remote Link backup."
+        OpenVpnConfirmDialog.show(this, "Restore backup?", latestBackup(),
+                "This replaces all System Manager settings, credentials, history, logs, and VPN files with what is "
+                        + "in this backup."
                         + (unsent == 0 ? "" : "\n\n" + unsentChanges(unsent) + " not on your calendar and contacts "
                         + "server yet. Sync them first, or they may never get there."),
                 "Restore", true, new OpenVpnConfirmDialog.Listener() {
@@ -9261,6 +9264,18 @@ public final class MainActivity extends Activity {
                         startSystemRestore();
                     }
                 });
+    }
+
+    /** The backup Restore brings back, for the user to see before agreeing. */
+    private OpenVpnConfirmDialog.Subject latestBackup() {
+        long madeAt = latestBackupMillis();
+        long size = SystemBackupStateStore.backupSizeBytes(this);
+        String date = madeAt <= 0L ? "Date unknown"
+                : new SimpleDateFormat("d MMMM yyyy, HH:mm", Locale.US).format(new Date(madeAt));
+        String detail = (madeAt <= 0L ? "" : ago(madeAt))
+                + (madeAt <= 0L || size <= 0L ? "" : " · ")
+                + (size <= 0L ? "" : OpenVpnService.formatBytes(size));
+        return new OpenVpnConfirmDialog.Subject("Latest backup", date, detail);
     }
 
     private void startSystemRestore() {

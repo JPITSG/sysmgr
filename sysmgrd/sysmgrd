@@ -46,6 +46,10 @@ const UPGRADE_WATCH_MAX_RETRIES = 4;
 // Bounds a malformed or accidental upload without forcing normal app backups
 // into memory. The request body is streamed directly to disk.
 const BACKUP_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+// How many full app backups to keep, the newest included.
+const BACKUP_KEEP = 5;
+// What linking a file fails with on storage that has no hard links, such as FAT or some network shares.
+const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
 const THROUGHPUT_TEST_BYTES = 1024 * 1024;
 const THROUGHPUT_CHUNK_MAX_BYTES = 64 * 1024;
 const THROUGHPUT_TEST_TIMEOUT_MS = 3 * 60000;
@@ -488,6 +492,92 @@ function createBackupStore(parsedArgs) {
   return {enabled: true, path: target, upload: null};
 }
 
+// The newest backup always has the configured name. Older ones sit next to it, named after
+// the moment (UTC) they were stored: sysmgr.backup.tar.gz -> sysmgr.backup.20260102T030405678Z.tar.gz
+function backupNameParts() {
+  const base = path.basename(backupStore.path);
+  const compound = base.match(/^(.+)(\.tar\.[^.]+)$/);
+  const extension = compound ? compound[2] : path.extname(base);
+  return {stem: base.slice(0, base.length - extension.length), extension};
+}
+
+// The older backups, newest first. Only names this daemon gives count, so that nothing else
+// someone keeps in the same folder is ever taken for one and removed.
+function olderBackups() {
+  const directory = path.dirname(backupStore.path);
+  const {stem, extension} = backupNameParts();
+  return fs.readdirSync(directory, {withFileTypes: true})
+    .filter((entry) => entry.isFile() && entry.name.startsWith(`${stem}.`) && entry.name.endsWith(extension) &&
+      /^\d{8}T\d{9}Z$/.test(entry.name.slice(stem.length + 1, entry.name.length - extension.length)))
+    .map((entry) => entry.name)
+    .sort()
+    .reverse()
+    .map((name) => path.join(directory, name));
+}
+
+// Gives the current backup a second name, under which it stays once the new one takes its
+// place. Until then it also keeps the configured name, so there is a latest backup at any
+// moment. Only storage without hard links has to do without it for that instant.
+function keepCurrentBackup() {
+  let current;
+  try {
+    current = fs.statSync(backupStore.path);
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      return '';
+    }
+    throw err;
+  }
+  const {stem, extension} = backupNameParts();
+  for (let millis = Math.floor(current.mtimeMs); ; millis += 1) {
+    const stamp = new Date(millis).toISOString().replace(/[-:.]/g, '');
+    const kept = path.join(path.dirname(backupStore.path), `${stem}.${stamp}${extension}`);
+    try {
+      fs.linkSync(backupStore.path, kept);
+      return kept;
+    } catch (err) {
+      if (NO_HARD_LINKS.has(err.code) && !fs.existsSync(kept)) {
+        fs.renameSync(backupStore.path, kept);
+        return kept;
+      }
+      if (err.code !== 'EEXIST' && !NO_HARD_LINKS.has(err.code)) {
+        throw err;
+      }
+      const existing = fs.statSync(kept);
+      if (existing.dev === current.dev && existing.ino === current.ino) {
+        // Left from an attempt that was cut off before the new backup took its place.
+        return kept;
+      }
+    }
+  }
+}
+
+// Makes an uploaded archive the latest backup. Returns the name the one before it now has.
+function storeBackup(tempPath) {
+  const kept = keepCurrentBackup();
+  try {
+    fs.renameSync(tempPath, backupStore.path);
+  } catch (err) {
+    if (kept && !fs.existsSync(backupStore.path)) {
+      fs.renameSync(kept, backupStore.path);
+    }
+    throw err;
+  }
+  return kept;
+}
+
+function removeSurplusBackups() {
+  try {
+    for (const surplus of olderBackups().slice(BACKUP_KEEP - 1)) {
+      fs.unlinkSync(surplus);
+      log(`backup removed path=${surplus} reason=surplus keep=${BACKUP_KEEP}`);
+    }
+  } catch (err) {
+    // The new backup is stored; the next one tries again.
+    log(`backup cleanup failed path=${backupStore.path} error=${err.message}`);
+  }
+}
+
 function createUpgradeStore(parsedArgs) {
   const target = String(parsedArgs.upgradeapk || '').trim();
   if (!target) {
@@ -683,20 +773,21 @@ function broadcastUpgradeStatus(store) {
 
 function backupInfo() {
   if (!backupStore.enabled) {
-    return {backup: false, backup_exists: false, backup_mtime: 0};
+    return {backup: false, backup_exists: false, backup_mtime: 0, backup_size: 0};
   }
   try {
     const stat = fs.statSync(backupStore.path);
     return {
       backup: stat.isFile(),
       backup_exists: stat.isFile(),
-      backup_mtime: stat.isFile() ? Math.round(stat.mtimeMs) : 0
+      backup_mtime: stat.isFile() ? Math.round(stat.mtimeMs) : 0,
+      backup_size: stat.isFile() ? stat.size : 0
     };
   } catch (err) {
     if (err.code !== 'ENOENT') {
       log(`backup status failed path=${backupStore.path} error=${err.message}`);
     }
-    return {backup: true, backup_exists: false, backup_mtime: 0};
+    return {backup: true, backup_exists: false, backup_mtime: 0, backup_size: 0};
   }
 }
 
@@ -1859,7 +1950,7 @@ function handleBackupUpload(req, res) {
         fs.closeSync(fd);
       }
       fs.chmodSync(tempPath, 0o600);
-      fs.renameSync(tempPath, backupStore.path);
+      const kept = storeBackup(tempPath);
       upload.complete = true;
       if (backupStore.upload === upload) {
         backupStore.upload = null;
@@ -1871,7 +1962,8 @@ function handleBackupUpload(req, res) {
         'cache-control': 'no-store'
       });
       res.end(body);
-      log(`backup stored path=${backupStore.path} bytes=${upload.bytes} sha256=${digest}`);
+      log(`backup stored path=${backupStore.path} bytes=${upload.bytes} sha256=${digest}${kept ? ` previous=${kept}` : ''}`);
+      removeSurplusBackups();
     } catch (err) {
       fail(500, 'could not store backup archive', err);
     }

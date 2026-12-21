@@ -56,12 +56,12 @@ final class RemoteBackupClient {
             int status = connection.getResponseCode();
             if (status < 200 || status >= 300) {
                 if (status == HttpURLConnection.HTTP_UNAVAILABLE) {
-                    SystemBackupStateStore.setServerState(app, false, false, 0L);
+                    SystemBackupStateStore.setServerState(app, false, false, 0L, 0L);
                 }
                 throw responseError(connection, status, "Backup failed");
             }
             SystemBackupStateStore.setServerState(app, true, true,
-                    System.currentTimeMillis());
+                    System.currentTimeMillis(), archive.length());
             consume(connection);
         } finally {
             connection.disconnect();
@@ -77,9 +77,9 @@ final class RemoteBackupClient {
             int status = connection.getResponseCode();
             if (status < 200 || status >= 300) {
                 if (status == HttpURLConnection.HTTP_NOT_FOUND) {
-                    SystemBackupStateStore.setServerState(app, true, false, 0L);
+                    SystemBackupStateStore.setServerState(app, true, false, 0L, 0L);
                 } else if (status == HttpURLConnection.HTTP_UNAVAILABLE) {
-                    SystemBackupStateStore.setServerState(app, false, false, 0L);
+                    SystemBackupStateStore.setServerState(app, false, false, 0L, 0L);
                 }
                 throw responseError(connection, status,
                         status == HttpURLConnection.HTTP_NOT_FOUND
@@ -102,7 +102,7 @@ final class RemoteBackupClient {
             }
             long modifiedAt = connection.getLastModified();
             SystemBackupStateStore.setServerState(app, true, true,
-                    modifiedAt > 0L ? modifiedAt : System.currentTimeMillis());
+                    modifiedAt > 0L ? modifiedAt : System.currentTimeMillis(), target.length());
             return target;
         } finally {
             connection.disconnect();

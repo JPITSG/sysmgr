@@ -142,8 +142,10 @@ the pieces are useful to others; it is provided as-is, with no warranty (see
 - **Full backup/restore over Remote Link** — one compressed `tar.gz` preserves
   all app preferences, credentials, notification history and images, the app
   log, queued notification backups, and the complete OpenVPN profile. Synced
-  calendars and contacts aren't included: they are downloaded again. The app
-  says so first if some of your changes to them haven't reached the server yet.
+  calendars and contacts aren't included: they are downloaded again. The server
+  keeps the five most recent backups; Restore brings back the latest one. The app
+  shows first when that one was made, and whether some of your changes to
+  calendars and contacts haven't reached their server yet.
 - **Remote Link quality tests** — measure average round-trip latency over a
   10-second sample window with live results, then measure both directions with
   live byte progress during a sequential exact 1 MiB upload to sysmgrd and
@@ -183,7 +185,7 @@ sysmgrd/sysmgrd          Node.js server daemon entry point
 sysmgrd/apk-version.js   Dependency-free APK manifest/version reader
 native/build-openvpn.sh  Reproducible cross-compile of the embedded openvpn binary
 design/                  Source for the launcher icon and the in-app icon set
-tests/                   Beacon recovery and sync tests, and a UI screenshot tour
+tests/                   Beacon recovery, sync and backup tests, and a UI screenshot tour
 ISSUES.md                Internal audit notes / known issues
 ```
 
@@ -214,6 +216,10 @@ Bluetooth reception or device-specific sleep behavior.
 Run `python3 tests/test_dav_sync.py` to check Calendar & Contacts without a
 phone or a server: reading and rewriting events and contacts, time zones, the
 HTTP and XML handling, and the sync itself with random changes and interruptions.
+
+Run `python3 tests/test_backup_keep.py` to check which backups the server keeps.
+It needs Node.js and openssl, and uploads to a private copy of sysmgrd on
+127.0.0.1 with its own control socket, so a running sysmgrd isn't disturbed.
 
 #### Interface assets
 
@@ -297,6 +303,14 @@ restores the authenticated archive through the Remote Link server at
 the configured `tar.gz` with mode `0600`. The Backup panel remains unavailable
 unless the Remote Link is connected and this option is configured.
 
+The configured file is always the latest backup. The four before it stay in the
+same folder, named after the moment (UTC) they were stored, for example
+`sysmgr.backup.20260102T030405678Z.tar.gz`; anything older is removed after the
+next successful upload. To go back to one of them, copy it over the configured
+file with `cp -p`, which keeps the date the app shows, and restore in the app.
+That replaces the latest backup, so copy that one elsewhere first if you still
+want it. sysmgrd needs no restart.
+
 In-app upgrades are enabled with `--upgradeapk=<path>` (or
 `upgradeapk /path/to/SystemManager.apk` in the config file). When configured,
 the app shows an Upgrade panel with the currently installed version and the
@@ -353,8 +367,8 @@ exemption).
   MySQL password, and its TLS certificate are provided/generated at run time;
   none are committed. Full app backups intentionally contain the app's private
   credentials (the calendar server's included) and VPN key material, so protect
-  the configured backup file like any other secret and keep it outside the
-  repository.
+  the configured backup file and the older ones next to it like any other secret
+  and keep them outside the repository.
 - **TLS is self-signed.** The app has a developer option to accept any TLS
   certificate for the Remote Link — appropriate only for a trusted LAN, not the
   public internet.
