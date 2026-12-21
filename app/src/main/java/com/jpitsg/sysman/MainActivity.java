@@ -52,6 +52,7 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.method.ScrollingMovementMethod;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -9253,11 +9254,12 @@ public final class MainActivity extends Activity {
 
     /** @param unsent changes to events and contacts that the restored settings may know nothing about */
     private void confirmSystemRestore(int unsent) {
-        OpenVpnConfirmDialog.show(this, "Restore backup?", latestBackup(),
-                "This replaces all System Manager settings, credentials, history, logs, and VPN files with what is "
+        CharSequence message = TextUtils.concat(latestBackup(),
+                "\n\nThis replaces all System Manager settings, credentials, history, logs, and VPN files with what is "
                         + "in this backup."
                         + (unsent == 0 ? "" : "\n\n" + unsentChanges(unsent) + " not on your calendar and contacts "
-                        + "server yet. Sync them first, or they may never get there."),
+                        + "server yet. Sync them first, or they may never get there."));
+        OpenVpnConfirmDialog.show(this, "Restore backup?", message,
                 "Restore", true, new OpenVpnConfirmDialog.Listener() {
                     @Override
                     public void onConfirm() {
@@ -9266,16 +9268,22 @@ public final class MainActivity extends Activity {
                 });
     }
 
-    /** The backup Restore brings back, for the user to see before agreeing. */
-    private OpenVpnConfirmDialog.Subject latestBackup() {
+    /** Which backup Restore brings back, as a paragraph with its date standing out. */
+    private CharSequence latestBackup() {
         long madeAt = latestBackupMillis();
         long size = SystemBackupStateStore.backupSizeBytes(this);
-        String date = madeAt <= 0L ? "Date unknown"
-                : new SimpleDateFormat("d MMMM yyyy, HH:mm", Locale.US).format(new Date(madeAt));
-        String detail = (madeAt <= 0L ? "" : ago(madeAt))
-                + (madeAt <= 0L || size <= 0L ? "" : " · ")
-                + (size <= 0L ? "" : OpenVpnService.formatBytes(size));
-        return new OpenVpnConfirmDialog.Subject("Latest backup", date, detail);
+        SpannableStringBuilder text = new SpannableStringBuilder("Latest backup: ");
+        int start = text.length();
+        text.append(madeAt <= 0L ? "date unknown"
+                : new SimpleDateFormat("d MMMM yyyy, HH:mm", Locale.US).format(new Date(madeAt)));
+        text.setSpan(new StyleSpan(Typeface.BOLD), start, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new ForegroundColorSpan(Ui.COLOR_TEXT), start, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        String age = madeAt <= 0L ? "" : ago(madeAt);
+        String sizeText = size <= 0L ? "" : OpenVpnService.formatBytes(size);
+        if (!age.isEmpty() || !sizeText.isEmpty()) {
+            text.append('\n').append(age).append(age.isEmpty() || sizeText.isEmpty() ? "" : " · ").append(sizeText);
+        }
+        return text;
     }
 
     private void startSystemRestore() {

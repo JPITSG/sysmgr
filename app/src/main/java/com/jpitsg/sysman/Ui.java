@@ -712,7 +712,7 @@ final class Ui {
         return t;
     }
 
-    static TextView dialogSubtitle(Context c, String text) {
+    static TextView dialogSubtitle(Context c, CharSequence text) {
         TextView t = new TextView(c);
         t.setText(text);
         t.setTextSize(13);
